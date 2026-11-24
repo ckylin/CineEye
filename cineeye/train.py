@@ -303,6 +303,12 @@ def train_finetune_mode(
     wd = float(get_value(cfg, "train.weight_decay", 1e-4))
     patience = int(get_value(cfg, "train.patience", 5))
     smoothing = float(get_value(cfg, "train.label_smoothing", 0.05))
+    # 最佳模型选择指标：val_loss（默认，历史行为）/ val_top1（推荐用于多类小样本）。
+    # 背景：enable label_smoothing 后 val_loss 早期最低，但准确率要到后期才升到最高；
+    # 按 loss 选点会保存"loss 最低但准确率不高"的早期权重（实测 97 类场景损失 8 个点）。
+    select_by = str(get_value(cfg, "train.select_by", "val_loss")).lower()
+    if select_by not in ("val_loss", "val_top1"):
+        select_by = "val_loss"
     # AMP 只在 CUDA 上有意义；CPU 的 bf16 前向通常更慢，直接走 fp32
     use_amp = bool(get_value(cfg, "train.amp", False)) and device.type == "cuda"
     # bf16 在 Ampere+（含 RTX 30/40/50 系）数值稳定、无需 GradScaler；
@@ -329,10 +335,15 @@ def train_finetune_mode(
         weight=_class_weights(y_all, n_cls, device), label_smoothing=smoothing,
     )
 
-    best_loss, best_epoch, best_state, stale = float("inf"), -1, None, 0
-    best_row: dict = {"val_top1": 0.0, "val_top5": 0.0}
+    # best_loss 在 select_by=val_top1 时实际存的是"最佳 val_top1"，初始化为 -inf
+    # 才能被第一个 epoch 的准确率刷新；val_loss 模式仍是 +inf（越低越好）。
+    best_loss = float("-inf") if select_by == "val_top1" else float("inf")
+    best_epoch, best_state, stale = -1, None, 0
+    best_row: dict = {"val_loss": float("inf"), "val_top1": 0.0, "val_top5": 0.0}
     history: list[dict] = []
-    log.warning("端到端微调在纯 CPU 上会非常慢，建议先用 feature 模式验证数据链路")
+    # 只在 CPU 上提示慢；GPU 上输出这条警告会让人误以为设备选错了（实际已用 CUDA）
+    if device.type != "cuda":
+        log.warning("端到端微调在纯 CPU 上会非常慢，建议先用 feature 模式验证数据链路")
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -387,10 +398,12 @@ def train_finetune_mode(
         log.info("epoch %3d | train %.4f | val %.4f | val_top1 %.3f",
                  epoch, row["train_loss"], val_loss, row["val_top1"])
         scheduler.step(val_loss)
-        # 微调每轮代价高，这里用固定 1e-4 作为改善阈值（不读 min_delta），
-        # 既过滤浮点噪声，又不至于因为阈值过大而过早停止
-        if val_loss < best_loss - 1e-4:
-            best_loss, best_epoch = val_loss, epoch
+        # 选点指标：按配置选 val_loss（越低越好）或 val_top1（越高越好）。
+        # 两种模式都用 1e-4 做噪声阈值；早停 patience 复用同一个 stale 计数。
+        monitored = val_loss if select_by == "val_loss" else row["val_top1"]
+        improved = (monitored < best_loss - 1e-4) if select_by == "val_loss" else (monitored > best_loss + 1e-4)
+        if improved:
+            best_loss, best_epoch = monitored, epoch
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             best_row = row
             stale = 0
@@ -400,10 +413,12 @@ def train_finetune_mode(
                 log.info("早停，最佳 epoch=%d", best_epoch)
                 break
 
-    if best_state:  # 载回最佳权重，保证保存/评估的是验证 loss 最低的那一版
+    if best_state:  # 载回最佳权重，保证保存/评估的是所选指标最佳的那一版
         model.load_state_dict(best_state)
     metrics = {
-        "mode": "finetune", "best_epoch": best_epoch, "best_val_loss": round(best_loss, 6),
+        "mode": "finetune", "best_epoch": best_epoch, "select_by": select_by,
+        # best_val_loss 恒为真实验证 loss（取最佳那轮的），不受 select_by 影响，兼容旧读取方
+        "best_val_loss": best_row["val_loss"],
         "val_top1": best_row["val_top1"], "val_top5": best_row["val_top5"],
         "feature_dim": model.feature_dim, "n_classes": n_cls,
     }

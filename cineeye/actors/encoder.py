@@ -36,7 +36,7 @@ from ..config import ROOT, get_value
 from ..data.dataset import IMAGENET_MEAN, IMAGENET_STD
 from ..device import resolve_device
 from ..models.cnn import build_backbone
-from ..utils import get_logger
+from ..utils import get_logger, imread_unicode
 
 log = get_logger("cineeye.actors.encoder")
 
@@ -165,7 +165,7 @@ class ActorEncoder:
             q = Path(p)
             if not q.is_absolute():
                 q = ROOT / q
-            img = cv2.imread(str(q))
+            img = imread_unicode(q)
             if img is None:
                 log.warning("跳过无法读取的图片：%s", q)
                 continue

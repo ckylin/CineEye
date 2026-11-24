@@ -131,7 +131,27 @@ HTTP 服务：
 
 ## 5. 用 GPU 训练
 
-### 5.1 端到端微调（GPU 推荐）
+> **换到 GPU 后效果没变好？先看这一节。** 默认 `configs/default.yaml` 是 `model.mode=feature`
+> （冻结主干 + 轻量分类头），这是为纯 CPU 设计的省时路线。即便在 GPU 上跑，feature 模式
+> 也只是**加速了固定特征的提取**，主干的 ImageNet 通用特征并没有针对你的影片适配，
+> 对「色调/场景相近的同类型电影」判别力天花板很低——这正是换 GPU 后效果没提升的根因。
+> **真正能提升效果的是端到端微调（finetune）。**
+
+### 5.1 一键 GPU 微调（推荐）
+
+项目内置了调好的 GPU 预设 `configs/gpu_finetune.yaml`（finetune + bf16 AMP + batch128 +
+更大分辨率 288 + 针对性 dropout/label_smoothing），一条命令即可：
+
+```bash
+./.venv/bin/python scripts/03_train.py --config configs/gpu_finetune.yaml
+```
+
+Windows 用 `python scripts/03_train.py --config configs/gpu_finetune.yaml`。
+显存不足（OOM）时把该配置里的 `train.batch_size` 从 128 调到 64/32。
+
+Web 管理后台「训练中心」也新增了「训练配置」下拉框，选「GPU 微调」即可异步触发，效果等同上面命令。
+
+### 5.2 手动指定参数（等价写法）
 
 ```bash
 ./.venv/bin/python scripts/03_train.py \
@@ -144,7 +164,7 @@ HTTP 服务：
     --set train.epochs=30
 ```
 
-### 5.2 冻结主干 feature 模式（更快）
+### 5.3 冻结主干 feature 模式（更快，但效果有上限）
 
 ```bash
 ./.venv/bin/python scripts/03_train.py \
@@ -155,7 +175,7 @@ HTTP 服务：
 
 > feature 模式提特征那一步也在 GPU 上跑（CPU 版是秒级缓存，GPU 更快）；分类头训练本身很轻。
 
-### 5.3 AMP 说明
+### 5.4 AMP 说明
 
 | `train.amp_dtype` | 适用 | 特点 |
 |---|---|---|

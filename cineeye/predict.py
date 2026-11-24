@@ -39,7 +39,7 @@ from .data.dataset import IMAGENET_MEAN, IMAGENET_STD
 from .data.extract_frames import sample_frames_from_video
 from .device import resolve_device
 from .models.cnn import CineEyeNet
-from .utils import get_logger
+from .utils import get_logger, imread_unicode
 
 log = get_logger()
 
@@ -252,7 +252,7 @@ class Predictor:
         p = Path(image_path)
         if not p.is_absolute() and not p.exists():
             p = ROOT / p
-        bgr = cv2.imread(str(p))
+        bgr = imread_unicode(p)
         if bgr is None:  # cv2 读失败不抛异常，只返回 None，必须显式检查
             raise FileNotFoundError(f"图片无法读取：{p}")
         # unsqueeze(0) 把单张 (3,H,W) 补成 batch=1
@@ -282,7 +282,7 @@ class Predictor:
             q = Path(p)
             if not q.is_absolute() and not q.exists():
                 q = ROOT / q
-            bgr = cv2.imread(str(q))
+            bgr = imread_unicode(q)
             if bgr is None:
                 log.warning("跳过无法读取的图片：%s", q)
                 continue

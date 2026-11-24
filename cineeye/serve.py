@@ -72,7 +72,7 @@ import numpy as np
 from .assets import AssetStore, load_tag_schema
 from .config import ROOT, get_value, load_config
 from .predict import Predictor
-from .utils import ensure_dir, get_logger
+from .utils import ensure_dir, get_logger, imread_unicode
 
 log = get_logger("cineeye.serve")
 
@@ -83,6 +83,7 @@ _PREDICTOR: Predictor | None = None
 _IDENTIFIER = None  # cineeye.identify.Identifier，惰性初始化
 _ACTOR_REC = None   # cineeye.actors.ActorRecognizer，演员识别独立单例（不依赖 best.pt）
 _DEVICE: str | None = None  # 启动参数 --device，供惰性初始化的 Identifier 复用
+_CFG: dict | None = None  # 启动参数 --config 加载的配置，供惰性初始化的各服务复用（保证自定义数据目录生效）
 # Web 管理后台的三个单例：资产库、任务管理器、前端静态目录
 _ASSET_STORE: AssetStore | None = None
 _JOB_MANAGER = None
@@ -105,14 +106,27 @@ def get_predictor() -> Predictor:
 
 def init_predictor(checkpoint: str | Path | None = None, cfg: dict | None = None,
                    device: str | None = None) -> Predictor:
-    """进程启动时调用一次：建全局 Predictor，并记下 --device 供后续扩展服务复用。
+    """进程启动时调用一次：建全局 Predictor，并记下 --device / --config 供后续扩展服务复用。
 
     device 留 None 时由 Predictor 自己按 cfg.train.device 解析（auto 会自动选 cuda/cpu）。
+    _CFG 保存 main() 传入的配置：让惰性初始化的 Identifier/AssetStore/ActorRecognizer
+    也遵循 --config（否则它们会各读 default.yaml，导致自定义数据目录下图库/档案走错路径）。
     """
-    global _PREDICTOR, _DEVICE
+    global _PREDICTOR, _DEVICE, _CFG
     _DEVICE = device
+    _CFG = cfg
     _PREDICTOR = Predictor(checkpoint=checkpoint, cfg=cfg, device=device)
     return _PREDICTOR
+
+
+def _effective_cfg() -> dict:
+    """返回启动时 --config 加载的配置；未指定时回退默认配置。
+
+    惰性初始化的单例（Identifier/AssetStore/ActorRecognizer）都应调用此函数，
+    否则用户传了 --config 却只有 Predictor 生效、其余仍读 default.yaml，
+    在自定义数据目录（如 CineEye_data）下会走错 metadata/gallery/actors 路径。
+    """
+    return _CFG if _CFG is not None else load_config()
 
 
 def get_actor_recognizer():
@@ -125,7 +139,7 @@ def get_actor_recognizer():
     global _ACTOR_REC
     if _ACTOR_REC is None:
         from .actors import ActorRecognizer
-        cfg = load_config()
+        cfg = _effective_cfg()
         if _DEVICE:
             from .config import set_value
             set_value(cfg, "train.device", _DEVICE)
@@ -144,7 +158,7 @@ def get_identifier():
     global _IDENTIFIER
     if _IDENTIFIER is None:
         from .identify import Identifier
-        _IDENTIFIER = Identifier(cfg=load_config(), device=_DEVICE)
+        _IDENTIFIER = Identifier(cfg=_effective_cfg(), device=_DEVICE)
     return _IDENTIFIER
 
 
@@ -158,7 +172,7 @@ def get_asset_store() -> AssetStore:
     """Web 后台资产库单例（惰性）。独立于电影模型，后台管理不依赖 best.pt。"""
     global _ASSET_STORE
     if _ASSET_STORE is None:
-        _ASSET_STORE = AssetStore(cfg=load_config())
+        _ASSET_STORE = AssetStore(cfg=_effective_cfg())
     return _ASSET_STORE
 
 
@@ -603,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = _resolve_path(str(item))
                 if not path.exists():
                     raise FileNotFoundError(f"图片不存在：{path}")
-                images.append(cv2.imread(str(path)))
+                images.append(imread_unicode(path))
                 sources.append(str(item))
         if not images:
             raise ValueError("需要提供 image / images / image_base64 / video 之一")
@@ -635,7 +649,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = _resolve_path(str(item))
                 if not path.exists():
                     raise FileNotFoundError(f"图片不存在：{path}")
-                img = cv2.imread(str(path))
+                img = imread_unicode(path)
                 if img is None:
                     # 文件存在但解码失败（损坏/特殊格式）要明确报错，不能把 None 传进编码器
                     raise ValueError(f"图片无法解码：{path}")
@@ -687,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(f"image_base64 解码失败：{exc}") from exc
 
         from .actors.dataset import add_photo_bytes
-        cfg = load_config()
+        cfg = _effective_cfg()
         result = add_photo_bytes(
             actor, blob,
             dest_dir=get_value(cfg, "actors.data_dir", "data/actors"),

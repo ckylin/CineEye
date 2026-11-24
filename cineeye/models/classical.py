@@ -51,7 +51,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import LinearSVC
 
 from ..config import ROOT, get_value
-from ..utils import ensure_dir, get_logger
+from ..utils import ensure_dir, get_logger, imread_unicode
 
 log = get_logger()
 
@@ -210,7 +210,7 @@ def extract_handcrafted(df: pd.DataFrame, cfg: dict, split: str, cache: bool = T
         p = Path(row.frame_path)
         if not p.is_absolute():
             p = ROOT / p
-        bgr = cv2.imread(str(p))
+        bgr = imread_unicode(p)
         if bgr is None:
             bgr = np.full((64, 64, 3), 128, dtype=np.uint8)
         X.append(image_to_features(bgr, use_hog))

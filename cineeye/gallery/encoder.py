@@ -30,7 +30,7 @@ from ..config import ROOT, get_value
 from ..data.dataset import IMAGENET_MEAN, IMAGENET_STD
 from ..device import resolve_device
 from ..models.cnn import CineEyeNet
-from ..utils import get_logger
+from ..utils import get_logger, imread_unicode
 
 log = get_logger("cineeye.gallery")
 
@@ -124,7 +124,7 @@ class ImageEncoder:
         p = Path(path)
         if not p.is_absolute() and not p.exists():
             p = ROOT / p
-        img = cv2.imread(str(p))
+        img = imread_unicode(p)
         if img is None:
             raise FileNotFoundError(f"图片无法读取：{p}")
         return img
@@ -185,7 +185,7 @@ class ImageEncoder:
             q = Path(p)
             if not q.is_absolute() and not q.exists():
                 q = ROOT / q
-            img = cv2.imread(str(q))
+            img = imread_unicode(q)
             if img is None:
                 log.warning("跳过无法读取的图片：%s", q)
                 continue  # 单张损坏不拖垮整批编码

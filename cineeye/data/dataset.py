@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import random
 import shutil
 from pathlib import Path
 
@@ -72,18 +73,45 @@ def load_manifest(cfg: dict) -> tuple[pd.DataFrame, dict[str, int]]:
     return df, label_map
 
 
+class RandomGamma:
+    """随机 gamma 校正（PIL 输入输出）。
+
+    用途：宣传剧照与视频帧的调色/曝光差异很大（剧照通常更亮、对比更强、
+    饱和度更高），而 ColorJitter 只能做线性亮度/对比扰动，模拟不了 gamma
+    这种非线性曲线。适度的随机 gamma 能显著提升模型对"同一场景不同调色"
+    的鲁棒性——这是剧照查询命中率的主要瓶颈之一。
+
+    Args:
+        max_delta: gamma 抖动幅度，实际 gamma 取 1±max_delta 之间均匀采样；
+            0 表示不启用。gamma>1 变暗，gamma<1 变亮。
+    """
+
+    def __init__(self, max_delta: float = 0.0):
+        self.max_delta = max(float(max_delta), 0.0)
+
+    def __call__(self, img):
+        if self.max_delta <= 0:
+            return img
+        gamma = 1.0 + random.uniform(-self.max_delta, self.max_delta)
+        arr = np.asarray(img).astype(np.float32) / 255.0
+        arr = np.clip(arr ** gamma, 0.0, 1.0) * 255.0
+        return Image.fromarray(arr.astype(np.uint8))
+
+
 def build_transforms(cfg: dict, train: bool = False):
     """构造图像预处理 / 增强流水线。
 
     验证与推理（``train=False``）只做 Resize + Normalize，必须完全确定，
     否则同一张图两次评估结果会不同，指标不可比。
 
-    训练（``train=True``）的增强策略是「保守增强」：
+    训练（``train=True``）的增强策略是「保守增强 + 抗调色扰动」：
     - 先用 Resize 放大到 1.15 倍再 RandomResizedCrop，等价于在略微裁切的
-      同时保留几乎全部构图（scale 下限 0.85、长宽比只允许 0.95~1.05）；
+      同时保留几乎全部构图（scale 下限默认 0.85、长宽比默认 0.95~1.05）；
     - 水平翻转默认关闭：电影画面翻转会镜像字幕与场景文字，
       而这些恰恰是强判别线索，翻转反而制造了不可能出现在测试集的样本；
-    - ColorJitter 只做轻度扰动（默认 0.15），用来抵抗不同片源的调色/亮度差异。
+    - ColorJitter 抵抗不同片源的调色/亮度差异（默认 0.15）；
+    - 可选 RandomGamma / GaussianBlur：模拟剧照与原片帧在曝光曲线、锐度上的
+      差异（默认关闭，需要更强的域鲁棒性时在配置里打开）。
 
     Args:
         cfg: 全局配置，读取 ``data.image_size`` 与 ``data.augmentation.*``。
@@ -107,13 +135,20 @@ def build_transforms(cfg: dict, train: bool = False):
     hflip = float(get_value(cfg, "data.augmentation.random_hflip", 0.0))
     jitter = float(get_value(cfg, "data.augmentation.color_jitter", 0.15))
     scale = get_value(cfg, "data.augmentation.random_resized_crop_scale", [0.85, 1.0])
+    ratio = get_value(cfg, "data.augmentation.random_resized_crop_ratio", [0.95, 1.05])
+    gamma = float(get_value(cfg, "data.augmentation.random_gamma", 0.0))
+    blur_p = float(get_value(cfg, "data.augmentation.gaussian_blur", 0.0))
     # 先放大再随机裁：等价于「轻微 zoom + 平移」，比直接 RandomCrop 更抗构图差异
     aug.append(transforms.Resize((int(size * 1.15), int(size * 1.15))))
-    aug.append(transforms.RandomResizedCrop(size, scale=tuple(scale), ratio=(0.95, 1.05)))
+    aug.append(transforms.RandomResizedCrop(size, scale=tuple(scale), ratio=tuple(ratio)))
     if hflip > 0:
         aug.append(transforms.RandomHorizontalFlip(hflip))
     if jitter > 0:
         aug.append(transforms.ColorJitter(brightness=jitter, contrast=jitter, saturation=jitter, hue=0.03))
+    if gamma > 0:
+        aug.append(RandomGamma(gamma))
+    if blur_p > 0:
+        aug.append(transforms.RandomApply([transforms.GaussianBlur(3, sigma=(0.1, 1.4))], p=blur_p))
     return transforms.Compose([*aug, *base])
 
 

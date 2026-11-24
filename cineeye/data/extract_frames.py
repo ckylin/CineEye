@@ -42,7 +42,7 @@ import numpy as np
 
 from ..config import ROOT, get_value
 from ..config import path as cfg_path
-from ..utils import ensure_dir, get_logger
+from ..utils import ensure_dir, get_logger, imwrite_unicode
 
 log = get_logger()
 
@@ -238,7 +238,7 @@ def extract_one_video(
         # 且 manifest 里 frame_index 与文件名一一对应，便于人工抽查。
         out_path = out_dir / f"{saved:06d}.jpg"
         # 显式指定 JPEG 质量（默认 95 会让 data/frames 体积翻倍，且训练用不到那么高）
-        cv2.imwrite(str(out_path), frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        imwrite_unicode(out_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         records.append({
             "frame_path": _relative_to_root(out_path),
             "label": label,

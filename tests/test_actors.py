@@ -18,6 +18,7 @@ from cineeye.actors import ActorRecognizer
 from cineeye.actors.dataset import add_photo_bytes, import_photos, read_manifest
 from cineeye.actors.train import run_training
 from cineeye.config import load_config, set_value
+from cineeye.utils import imwrite_unicode
 
 COLORS = {"演员甲": (30, 60, 200), "演员乙": (60, 200, 60), "演员丙": (200, 120, 30)}
 
@@ -32,7 +33,7 @@ def _make_photos(root, per_actor: int = 8, duplicate: bool = True):
             img = np.full((160, 160, 3), color, np.uint8)
             img = cv2.add(img, rng.integers(0, 40, (160, 160, 3), dtype=np.uint8))
             cv2.circle(img, (60 + i * 3, 70), 30 + i, (255, 255, 255), -1)
-            cv2.imwrite(str(d / f"{i:03d}.jpg"), img)
+            imwrite_unicode(d / f"{i:03d}.jpg", img)
     if duplicate:
         # 同一张图换个名字再放一份：验证按内容去重
         (root / "演员甲" / "copy.jpg").write_bytes((root / "演员甲" / "000.jpg").read_bytes())
@@ -89,7 +90,7 @@ def test_csv_labels_import(tmp_path):
     photos.mkdir()
     for i in range(4):
         img = np.full((120, 120, 3), (20 * i, 100, 150), np.uint8)
-        cv2.imwrite(str(photos / f"a{i}.jpg"), img)
+        imwrite_unicode(photos / f"a{i}.jpg", img)
     csv_path = tmp_path / "labels.csv"
     csv_path.write_text(
         "path,actor,name_en\n" + "".join(f"raw/a{i}.jpg,演员甲,Actress A\n" for i in range(4)),

@@ -5,6 +5,7 @@ import { api } from '../api.js'
 export default function Train() {
   const [kind, setKind] = useState('train_movie')
   const [epochs, setEpochs] = useState('')
+  const [config, setConfig] = useState('configs/default.yaml')
   const [tasks, setTasks] = useState([])
   const [selected, setSelected] = useState(null)
   const [detail, setDetail] = useState(null)
@@ -35,6 +36,9 @@ export default function Train() {
     try {
       const payload = { kind }
       if (epochs) payload.epochs = Number(epochs)
+      // 训练配置随任务透传给后端 jobs（cwd=项目根，相对路径可直接用）。
+      // GPU 预设会开启端到端微调 + AMP，是同类电影识别效果提升的关键。
+      if (config) payload.config = config
       const d = await api.post('/admin/train', payload)
       setSelected(d.task_id)
       setDetail(await api.get('/admin/tasks/' + d.task_id))
@@ -71,10 +75,16 @@ export default function Train() {
                 <option value="refresh_derived">同步标签到现有流程</option>
               </select>
             </label>
-            <label className="field"><span>训练轮数（留空用默认）</span>
-              <input className="input" type="number" placeholder="如 40" value={epochs} onChange={(e) => setEpochs(e.target.value)} />
+            <label className="field"><span>训练配置</span>
+              <select className="select" value={config} onChange={(e) => setConfig(e.target.value)}>
+                <option value="configs/default.yaml">默认（feature 冻结主干，CPU/通用）</option>
+                <option value="configs/gpu_finetune.yaml">GPU 微调（端到端 finetune + AMP，效果更佳）</option>
+              </select>
             </label>
-            <div className="hint">任务在后台异步执行，点击后立即返回任务号，不会卡住页面。可在下方查看进度与日志。</div>
+            <label className="field"><span>训练轮数（留空用配置默认值）</span>
+              <input className="input" type="number" placeholder="如 30" value={epochs} onChange={(e) => setEpochs(e.target.value)} />
+            </label>
+            <div className="hint">换到 NVIDIA GPU 后建议选「GPU 微调」配置：让主干参与端到端微调，比冻结特征的识别效果明显更好。任务在后台异步执行，点击后立即返回任务号，可在下方查看进度与日志。</div>
             {error && <div className="error">{error}</div>}
             <button className="btn btn-primary" onClick={start} disabled={starting}>
               {starting ? <><span className="spinner" /> 提交中…</> : '开始训练'}

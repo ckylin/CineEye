@@ -19,6 +19,7 @@ from cineeye.assets import (
     AssetStore, KIND_DEFAULT_PURPOSE, load_tag_schema, validate_tags,
 )
 from cineeye.config import ROOT
+from cineeye.utils import imwrite_unicode
 
 
 @pytest.fixture
@@ -28,7 +29,7 @@ def store(tmp_path):
 
 def make_image(path: Path, color=(40, 80, 200)) -> Path:
     img = np.full((120, 160, 3), color, np.uint8)
-    cv2.imwrite(str(path), img)
+    imwrite_unicode(path, img)
     return path
 
 

@@ -37,7 +37,7 @@ import torch
 import torch.nn as nn
 
 from ..config import ROOT, get_value
-from ..utils import ensure_dir, get_logger
+from ..utils import ensure_dir, get_logger, imread_unicode
 from .dataset import PhotoRecord, abs_path, prepare_face, read_manifest
 from .encoder import ActorEncoder
 from .face import FaceDetector
@@ -124,7 +124,7 @@ def extract_features(cfg: dict, records: list[PhotoRecord], encoder: ActorEncode
     keep: list[PhotoRecord] = []
     face_ok: list[bool] = []
     for r in records:
-        img = cv2.imread(str(abs_path(r.path)))
+        img = imread_unicode(abs_path(r.path))
         if img is None:
             log.warning("跳过无法读取的图片：%s", r.path)
             continue
@@ -370,7 +370,7 @@ def _unknown_confs(cfg: dict, encoder: ActorEncoder, detector: FaceDetector | No
         return None
     crops = []
     for p in paths:
-        img = cv2.imread(str(p))
+        img = imread_unicode(p)
         if img is None:
             continue
         crop, _ = prepare_face(img, detector, mode=crop_mode, pad=pad, fallback_whole=True)

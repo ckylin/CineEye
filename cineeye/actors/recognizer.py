@@ -37,7 +37,7 @@ import torch
 
 from ..config import ROOT, get_value, path as cfg_path
 from ..metadata import MetaStore
-from ..utils import get_logger
+from ..utils import get_logger, imread_unicode
 from .dataset import IMG_EXTS, prepare_face
 from .encoder import ActorEncoder
 from .face import FaceDetector
@@ -187,7 +187,7 @@ class ActorRecognizer:
         faces: list[np.ndarray] = []
         names: list[str] = []
         for actor, path in pairs:
-            img = cv2.imread(str(path))
+            img = imread_unicode(path)
             if img is None:
                 log.warning("跳过无法读取的参考图：%s", path)
                 continue

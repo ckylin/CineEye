@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,51 @@ class Identifier:
         # 图库相似度返回门槛：低于此值的候选不返回（默认 0.8，即 80%）。
         # 只作用于图库检索的 similarity，不受分类器融合影响；设 0 可关闭门槛。
         self.min_similarity = float(get_value(self.cfg, "identify.min_similarity", 0.8))
+        # 自适应排序阈值：候选最高图库相似度 >= 此值视为「精确命中」（训练原图/同一帧），
+        # 此时按图库相似度排序，避免分类器把相似度 1.0 的原图挤下去（历史用例）。
+        # 低于此值说明都是中低相似度的近似画面（如剧照 vs 训练帧），区分度低，
+        # 改用融合分排序，让在目标类别上训练过的分类器主导（新场景用例）。
+        # 默认 0.9；设 1.01 可始终走融合排序，设 0 则始终按图库相似度（旧行为）。
+        self.fusion_rank_threshold = float(get_value(self.cfg, "identify.fusion_rank_threshold", 0.9))
+        # 融合分权重：fused = w_sim × 图库相似度 + (1-w_sim) × 分类器置信度。
+        # 默认 0.6/0.4。图库扩容后检索更可靠，可上调 w_sim（如 0.7）压过分类器的噪声。
+        self.fusion_sim_weight = float(get_value(self.cfg, "identify.fusion_sim_weight", 0.6))
+        self.fusion_sim_weight = min(max(self.fusion_sim_weight, 0.0), 1.0)
+        # 最终返回门槛：按「排序分」过滤，低于此值的候选不返回。
+        # 与 min_similarity（图库相似度门槛）分工不同：
+        # - min_similarity 在分类器介入前粗筛，只保证"画面有点像"；
+        # - min_confidence 是排序分（精确命中=similarity，近似画面=fused_score）
+        #   的最终门槛，保证"返回的每一条都够可信"。默认 0.6，设 0 关闭。
+        self.min_confidence = float(get_value(self.cfg, "identify.min_confidence", 0.6))
+        # 查询侧多裁剪：单图查询时把原图裁出若干局部视图一并检索、取最大相似度。
+        # 剧照常是全景/远景而图库帧多为中近景，整图编码会被"户外/绿树/天空"
+        # 这类大场景主导，人脸与服饰细节被平均掉。多裁剪等价于"在原图里找到
+        # 与图库帧对齐的那块画面"，对取景差异鲁棒。默认开启。
+        self.query_multicrop = bool(get_value(self.cfg, "identify.query_multicrop", True))
+        # 开集拒识（「这张图可能根本不在片库里」）：
+        # 图库检索是封闭集——库里只有 97 部时，任何图片都会被找到"最像的一部"，
+        # 于是用户上传一部片库外电影的剧照，也会拿到 3 个看起来很有信心的错误结果。
+        # 判别依据是**候选分离度**而不是绝对相似度：真命中时 top1 明显甩开其余候选，
+        # 库外图片则是"一堆候选挤在一起"（实测 top1 相似度 0.945 vs 0.843 重叠严重，
+        # 而 top1-mean(top2..5) 是 0.094 vs 0.014，几乎不重叠）。
+        # calibration_file 里存 logistic 回归系数，把 (top1, 分离度) 映射成
+        # 「这条结果正确的概率」，AUC≈0.97。没有标定文件时退化为仅返回分离度。
+        self.calib: dict | None = None
+        calib_path = get_value(self.cfg, "identify.calibration_file", "")
+        if calib_path:
+            cp = Path(str(calib_path))
+            if not cp.is_absolute():
+                cp = ROOT / cp
+            if cp.exists():
+                try:
+                    self.calib = json.loads(cp.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:  # noqa: BLE001
+                    log.warning("标定文件读取失败，跳过开集拒识：%s", exc)
+        # 拒绝阈值：标定概率低于此值视为「不在片库」。0.40 是实测的操作点——
+        # 库内图通过约 96%，库外图（留出 10 部片模拟）误通过约 49%，
+        # 但对真正无关的画面（带水印的翻拍屏幕照）概率只有 0.31，能被挡住。
+        self.min_calibrated = float(get_value(self.cfg, "identify.min_calibrated", 0.40))
+        self.reject_unknown = bool(get_value(self.cfg, "identify.reject_unknown", False))
         # 封闭集分类器作为帧类图片的辅助证据（与图库检索互补）
         self.classifier = None
         if with_classifier:
@@ -88,6 +135,110 @@ class Identifier:
             except FileNotFoundError as exc:
                 # 权重缺失只降级不失败：开放集图库检索依然可用
                 log.warning("分类器权重不可用，仅用图库检索：%s", exc)
+
+    # ---------------------------------------------------------------- 查询侧多裁剪
+    def _expand_views(self, img: np.ndarray) -> list[np.ndarray]:
+        """把一张查询图裁出若干局部视图，用于抵抗取景/景别差异。
+
+        动机（实测）：同一场景的剧照（两人坐在草地上的全景）与训练帧（同场景
+        近景特写）整图相似度只有 0.80，而另一部片的"校园公园"全景却有 0.82——
+        因为整图编码被绿色草地/晴天这类大场景占据，人物细节被平均掉。
+        裁出局部后各自检索、按电影取最大相似度，等于在查询图里寻找与图库帧
+        对齐的那块画面，同场景的近景裁剪会明显胜出。
+
+        Args:
+            img: BGR ndarray。
+
+        Returns:
+            视图列表（含原图本身）：整图 + 中心 72%/50% + 左右各 62% 宽。
+        """
+        h, w = img.shape[:2]
+        if h < 32 or w < 32:
+            return [img]
+        views = [img]
+        for scale in (0.72, 0.50):
+            ch, cw = int(h * scale), int(w * scale)
+            y0, x0 = (h - ch) // 2, (w - cw) // 2
+            views.append(np.ascontiguousarray(img[y0:y0 + ch, x0:x0 + cw]))
+        # 对话镜头常是"一人一半"，左右半幅单独成视图覆盖偏侧构图
+        ch, cw = int(h * 0.86), int(w * 0.62)
+        y0 = (h - ch) // 2
+        views.append(np.ascontiguousarray(img[y0:y0 + ch, 0:cw]))
+        views.append(np.ascontiguousarray(img[y0:y0 + ch, w - cw:w]))
+        return views
+
+    # ---------------------------------------------------------------- 排序
+    def _rank_hits(self, hits: list[dict]) -> list[dict]:
+        """自适应排序：精确命中走图库相似度，近似画面走融合分。
+
+        背景（两种场景的最优排序相反，不能二选一）：
+        - 训练原图/同一帧：图库相似度≈1.0 已是铁证，分类器受类别混淆影响可能给错
+          （历史 bug：movie_01 原图相似度 1.0 却被分类器挤到第二），此时必须按
+          similarity 排，否则破坏既有行为。
+        - 剧照/截图 vs 训练帧：相似度普遍 0.7 上下且彼此接近（"两人拥抱"这类
+          通用场景多部电影都像），图库区分度不够，而分类器在目标类别上训练过，
+          判别力更强，此时按 fused_score（0.6×相似度 + 0.4×分类器）排更准。
+
+        判据：取候选最高 similarity 与 fusion_rank_threshold 比较。
+        排序所用的分数会写回 ``hit["rank_score"]``，并作为对外 ``confidence``
+        （因此 confidence 一定随列表单调递减）；原始图库相似度仍在
+        ``evidence.similarity``，融合分在 ``evidence.fused_score``。
+
+        Args:
+            hits: 已过门槛、已写入 fused_score（若有分类器）的候选列表，原地排序。
+
+        Returns:
+            排序后的 hits（同一个列表对象）。
+        """
+        if not hits:
+            return hits
+        top_sim = max(float(h.get("similarity") or 0.0) for h in hits)
+        # 有精确命中候选 → 按图库相似度（保护历史用例）；否则按融合分。
+        # 无分类器时 fused_score 不存在，回退按相似度。
+        use_fusion = (top_sim < self.fusion_rank_threshold
+                      and all("fused_score" in h for h in hits))
+        if use_fusion:
+            hits.sort(key=lambda d: (-float(d["fused_score"]), -float(d["similarity"])))
+        else:
+            hits.sort(key=lambda d: -float(d["similarity"]))
+        # 把「实际用于排序的分数」写进 rank_score，供 confidence 与最终门槛使用。
+        # 这样返回的 confidence 一定随列表单调递减（此前 confidence 恒为 similarity，
+        # 而列表按 fused_score 排，导致前端看到的"置信度"顺序是乱的）。
+        for h in hits:
+            h["rank_score"] = round(float(h["fused_score"] if use_fusion else h["similarity"]), 6)
+        return hits
+
+    # ---------------------------------------------------------------- 开集判据
+    def _calibrated(self, hits: list[dict]) -> tuple[float | None, float | None]:
+        """把候选分布映射成「这条结果正确的概率」与候选分离度。
+
+        为什么需要：图库检索是封闭集的，库里只有 N 部片时，任何图片都会被找到
+        "最像的一部"。用户上传片库外电影的剧照，也会拿到几个看着很有信心的错误
+        结果。要判断"是否在库内"，绝对相似度不可靠（实测库内 0.945 / 库外 0.843，
+        重叠严重），**候选分离度**才可靠（0.094 / 0.014，几乎不重叠）。
+
+        Args:
+            hits: 已排序的候选（含 similarity）。
+
+        Returns:
+            ``(probability, separation)``。separation = top1 − mean(top2..5)；
+            probability 由 ``identify.calibration_file`` 的 logistic 系数算出，
+            无标定文件时为 None（此时只返回 separation，不做拒识）。
+        """
+        if not hits:
+            return None, None
+        sims = sorted((float(h.get("similarity") or 0.0) for h in hits), reverse=True)[:5]
+        top1 = sims[0]
+        sep = top1 - (sum(sims[1:]) / len(sims[1:])) if len(sims) > 1 else top1
+        sep = round(sep, 6)
+        if not self.calib:
+            return None, sep
+        try:
+            w = self.calib["coef"]
+            z = float(w[0]) * top1 + float(w[1]) * sep + float(self.calib["intercept"])
+            return 1.0 / (1.0 + math.exp(-z)), sep
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None, sep
 
     # ---------------------------------------------------------------- 分类器证据
     def _classifier_scores(self, images: list[np.ndarray]) -> dict[str, float]:
@@ -127,10 +278,17 @@ class Identifier:
         """
         movie = self.store.get_movie(hit["movie_id"]) or {}
         aliases = movie.get("aliases") or []
+        # confidence 用「排序分」而不是原始相似度：这样前端展示的置信度一定
+        # 随列表倒序（旧版恒为 similarity，而列表按 fused_score 排，顺序看起来是乱的）。
+        conf = hit.get("rank_score")
+        if conf is None:
+            conf = hit.get("fused_score")
+        if conf is None:
+            conf = hit.get("similarity", 0.0)
         # 找不到档案时 title 回退为 movie_id，保证结果结构始终可用
         return {
             "movie_id": hit["movie_id"],
-            "confidence": hit.get("similarity", 0.0),
+            "confidence": conf,
             "title": movie.get("primary_title") or hit["movie_id"],
             "original_title": movie.get("original_title"),
             "aliases": [
@@ -166,17 +324,24 @@ class Identifier:
             with_actors: 是否附带演员识别。
 
         Returns:
-            {input_type, num_images, matches, actor, elapsed_ms}，
-            matches 内每项为 _enrich 结构：similarity 为图库相似度（≥门槛、
-            与 confidence 和排序同口径）；classifier_confidence 与 fused_score
-            仅作辅助证据。全部候选低于门槛时 matches 为空数组。
+            {input_type, num_images, matches, actor, elapsed_ms}。
+            matches 内每项为 _enrich 结构：``confidence`` 为排序分（随列表倒序，
+            且 ≥ min_confidence）；``evidence.similarity`` 为原始图库相似度，
+            ``evidence.fused_score`` / ``classifier_confidence`` 为辅助证据。
+            全部候选低于门槛时 matches 为空数组。
         """
         t0 = time.time()
         k = top_k or self.top_k
+        # 单图查询启用多裁剪：把原图裁出若干局部视图一起检索，按电影取最大相似度。
+        # 剧照/截图的取景常与图库帧不同（全景 vs 近景），整图编码会被大场景主导。
+        views = None
+        if len(images) == 1 and getattr(self, "query_multicrop", True):
+            views = self._expand_views(images[0])
+        query = views if views else images
         # 多取 3 倍候选，融合分类器重排后再截断到 top_k，
         # 否则真候选可能排在融合前的 top_k 之外、没机会被捞回来
-        hits = self.gallery.search_images(images, top_k=k * 3,
-                                          kind=kind, aggregation=aggregation)
+        hits = self.gallery.search_images(query, top_k=k * 3, kind=kind,
+                                          aggregation="max" if views else aggregation)
 
         # 第一步：图库相似度硬门槛。低于 min_similarity 的候选直接丢弃，
         # 这一步在分类器介入之前完成，保证"返回的一定是画面够像的"。
@@ -188,16 +353,30 @@ class Identifier:
         # 拉低到 0.62，出现"训练图也认不出"；现在相似度/排序/展示三者统一。
         cls_scores: dict[str, float] = {}
         if (kind in (None, "frame")) and self.classifier:
-            cls_scores = self._classifier_scores(images)
+            # 分类器同样吃多裁剪视图做 TTA：取景差异被平均掉，置信度更稳
+            cls_scores = self._classifier_scores(query)
             for hit in hits:
                 c = cls_scores.get(hit["movie_id"])
                 if c is not None:
                     hit["classifier_confidence"] = round(c, 6)
-                    hit["fused_score"] = round(0.6 * hit["similarity"] + 0.4 * c, 6)
+                    hit["fused_score"] = round(self.fusion_sim_weight * hit["similarity"] + (1 - self.fusion_sim_weight) * c, 6)
 
-        # 第三步：按图库相似度降序截断（第一名即画面最像的，分数与门槛同口径）
-        hits.sort(key=lambda d: -d["similarity"])
+        # 第三步：自适应排序后截断（精确命中按图库相似度，近似画面按融合分）
+        self._rank_hits(hits)
+        # 第四步：最终置信度门槛。排序分低于 min_confidence 的一律不返回，
+        # 保证"返回的每一条都够可信"，宁可不认也不给低分乱猜。
+        min_conf = float(getattr(self, "min_confidence", 0.0) or 0.0)
+        if min_conf > 0:
+            hits = [h for h in hits if float(h.get("rank_score") or 0.0) >= min_conf]
+        # 第五步：开集判据。库外图片的候选会挤成一团（分离度低、标定概率低），
+        # 此时返回空，而不是给出几个"最像"的错误答案。
+        prob, sep = self._calibrated(hits)
         hits = hits[:k]
+        rejected = bool(getattr(self, "reject_unknown", False)
+                        and prob is not None
+                        and prob < float(getattr(self, "min_calibrated", 0.4)))
+        if rejected:
+            hits = []
         matches = [self._enrich(h) for h in hits]
         for m in matches:
             m["evidence"]["classifier_confidence"] = cls_scores.get(m["movie_id"])
@@ -211,6 +390,12 @@ class Identifier:
             "input_type": "images",
             "num_images": len(images),
             "matches": matches,
+            # 开集判据（供前端区分「真命中」与「库里没有、只是挑了个最像的」）：
+            # in_library 为 False 时 matches 一定为空，reason 说明原因。
+            "in_library": None if prob is None else (not rejected),
+            "calibrated_confidence": None if prob is None else round(prob, 4),
+            "separation": sep,
+            "reason": "not_in_library" if rejected else None,
             "actor": actor_info,
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
@@ -257,7 +442,7 @@ class Identifier:
         frames = sample_frames_from_video(p, num_frames)
         k = top_k or self.top_k
         # 与 identify_images 完全一致的策略：先按图库相似度过硬门槛，
-        # 分类器只记录辅助证据，最后按图库相似度排序截断。
+        # 分类器记录辅助证据，最后自适应排序（精确命中按相似度，近似画面按融合分）截断。
         hits = self.gallery.search_images(frames, top_k=k * 3, kind=kind)
         hits = [h for h in hits if h["similarity"] >= self.min_similarity]
         cls_scores: dict[str, float] = {}
@@ -267,9 +452,19 @@ class Identifier:
                 c = cls_scores.get(hit["movie_id"])
                 if c is not None:
                     hit["classifier_confidence"] = round(c, 6)
-                    hit["fused_score"] = round(0.6 * hit["similarity"] + 0.4 * c, 6)
-        hits.sort(key=lambda d: -d["similarity"])
+                    hit["fused_score"] = round(self.fusion_sim_weight * hit["similarity"] + (1 - self.fusion_sim_weight) * c, 6)
+        self._rank_hits(hits)
+        # 与 identify_images 同一套最终门槛：排序分低于 min_confidence 的不返回
+        min_conf = float(getattr(self, "min_confidence", 0.0) or 0.0)
+        if min_conf > 0:
+            hits = [h for h in hits if float(h.get("rank_score") or 0.0) >= min_conf]
+        prob, sep = self._calibrated(hits)
         hits = hits[:k]
+        rejected = bool(getattr(self, "reject_unknown", False)
+                        and prob is not None
+                        and prob < float(getattr(self, "min_calibrated", 0.4)))
+        if rejected:
+            hits = []
         matches = [self._enrich(h) for h in hits]
         for m in matches:
             m["evidence"]["classifier_confidence"] = cls_scores.get(m["movie_id"])
@@ -281,6 +476,10 @@ class Identifier:
             "source": str(p),
             "num_frames": len(frames),
             "matches": matches,
+            "in_library": None if prob is None else (not rejected),
+            "calibrated_confidence": None if prob is None else round(prob, 4),
+            "separation": sep,
+            "reason": "not_in_library" if rejected else None,
             "actor": actor_info,
             "elapsed_ms": int((time.time() - t0) * 1000),
         }

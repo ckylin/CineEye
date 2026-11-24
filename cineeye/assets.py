@@ -42,7 +42,7 @@ from typing import Any, Iterator
 import cv2
 
 from .config import ROOT, get_value
-from .utils import ensure_dir, get_logger
+from .utils import ensure_dir, get_logger, imread_unicode
 
 log = get_logger("cineeye.assets")
 
@@ -308,7 +308,7 @@ class AssetStore:
         width = height = None
         duration = None
         if asset_type == "image":
-            img = cv2.imread(str(p))
+            img = imread_unicode(p)
             if img is not None:
                 height, width = img.shape[:2]
         else:

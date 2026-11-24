@@ -169,6 +169,72 @@ def file_signature(paths: list[str | Path] | None = None, extra: str = "") -> st
     return h.hexdigest()[:16]
 
 
+def imread_unicode(path: str | Path, flags: int | None = None):
+    """路径安全的图片读取：兼容中文/非 ASCII 路径（Windows 下 cv2.imread 会静默失败）。
+
+    背景（真实的 Windows 坑）：OpenCV 4.x 在 Windows 上 ``cv2.imread`` 对含中文
+    的路径会返回 None（或读到失败），因为它在 C++ 层用 ANSI 路径 API。项目里
+    演员名、电影名常用于目录名，一旦是中文，照片就读不进来。解决方法是绕开
+    OpenCV 的文件路径 API：用 Python 的 ``Path.read_bytes`` 读成字节，再交给
+    ``cv2.imdecode`` 解码——Python 的文件 API 全程支持 Unicode 路径。
+
+    读取失败时返回 None，与 ``cv2.imread`` 的语义保持一致，调用方无需改判断逻辑。
+
+    Args:
+        path: 图片路径（可含中文/空格）。
+        flags: 透传给 cv2.imdecode 的读取标志（如 cv2.IMREAD_GRAYSCALE）；
+            None 时用 cv2.IMREAD_COLOR（输出 3 通道 BGR）。
+
+    Returns:
+        BGR ndarray，或读取/解码失败时 None。
+    """
+    import cv2  # 延迟导入：避免 utils 在纯工具场景也依赖 OpenCV
+
+    import numpy as np
+
+    if flags is None:
+        flags = cv2.IMREAD_COLOR
+    try:
+        data = np.frombuffer(Path(path).read_bytes(), dtype=np.uint8)
+        return cv2.imdecode(data, flags)
+    except Exception:  # noqa: BLE001 - 文件不存在/权限问题/损坏图，统一按"读不到"处理
+        return None
+
+
+def imwrite_unicode(path: str | Path, img, params: list[int] | None = None) -> bool:
+    """路径安全的图片写入：兼容中文/非 ASCII 路径，返回值语义同 cv2.imwrite。
+
+    与 :func:`imread_unicode` 对称：``cv2.imwrite`` 在 Windows 上对中文路径
+    会**返回 True 却不写文件**（最隐蔽的失败形态），改用 ``cv2.imencode``
+    编码到内存、再用 ``Path.write_bytes`` 落盘，由 Python 处理 Unicode 路径。
+
+    Args:
+        path: 输出路径（可含中文/空格）；父目录需已存在。
+        img: BGR ndarray。
+        params: 透传给 cv2.imencode 的编码参数，如
+            ``[int(cv2.IMWRITE_JPEG_QUALITY), 95]``。
+
+    Returns:
+        True 表示写入成功，False 表示编码或写盘失败。
+    """
+    import cv2
+
+    import numpy as np
+
+    try:
+        ext = Path(path).suffix or ".jpg"
+        if params:
+            ok, buf = cv2.imencode(ext, img, params)
+        else:
+            ok, buf = cv2.imencode(ext, img)
+        if not ok:
+            return False
+        Path(path).write_bytes(buf.tobytes())
+        return True
+    except Exception:  # noqa: BLE001 - 目录不可写/磁盘满等，返回 False 交给调用方判断
+        return False
+
+
 @contextmanager
 def timer(label: str, logger: logging.Logger | None = None):
     """计时上下文管理器，退出时输出「label 耗时 X.Xs」。

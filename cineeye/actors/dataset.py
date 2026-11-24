@@ -36,7 +36,7 @@ import cv2
 import numpy as np
 
 from ..config import ROOT
-from ..utils import ensure_dir, get_logger
+from ..utils import ensure_dir, get_logger, imread_unicode, imwrite_unicode
 
 log = get_logger("cineeye.actors.data")
 
@@ -269,7 +269,7 @@ def n_train(total: int, n_val: int, n_test: int) -> int:
 
 def _validate_image(path: Path, min_side: int = 48) -> tuple[bool, str]:
     """校验图片可读且尺寸够大；返回 (是否可用, 说明)。"""
-    img = cv2.imread(str(path))
+    img = imread_unicode(path)
     if img is None:
         return False, "无法解码"
     h, w = img.shape[:2]
@@ -488,7 +488,7 @@ def add_photo_bytes(actor: str, data: bytes, dest_dir: str | Path = "data/actors
     ext = ".jpg"  # 统一转存为 jpg，避免 png/webp 混装带来的解码差异
     out_path = actor_dir / f"{digest[:12]}{ext}"
     if not out_path.exists():
-        cv2.imwrite(str(out_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        imwrite_unicode(out_path, img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
 
     if store is None:
         from ..metadata import MetaStore
@@ -560,7 +560,7 @@ def add_face_flags(records: list[PhotoRecord], detector: Any | None,
     不改变 manifest 的顺序，也不裁剪图片；真正的裁剪在训练/推理时做。
     """
     for r in records:
-        img = cv2.imread(str(abs_path(r.path)))
+        img = imread_unicode(abs_path(r.path))
         if img is None:
             r.face_ok = "0"
             continue
