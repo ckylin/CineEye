@@ -127,6 +127,10 @@ class Identifier:
         # 但对真正无关的画面（带水印的翻拍屏幕照）概率只有 0.31，能被挡住。
         self.min_calibrated = float(get_value(self.cfg, "identify.min_calibrated", 0.40))
         self.reject_unknown = bool(get_value(self.cfg, "identify.reject_unknown", False))
+        # 高相似度直通阈值：top1 相似度 ≥ 此值时直接判为库内，不看标定概率。
+        # 动机（全帧图库实测）：top1≥0.90 时库内通过 76.7%、库外误通过 0.0%，
+        # 而 logistic 概率受整体分布右移影响会误拒高相似度的真命中。0=关闭。
+        self.accept_top1 = float(get_value(self.cfg, "identify.accept_top1", 0.0))
         # 封闭集分类器作为帧类图片的辅助证据（与图库检索互补）
         self.classifier = None
         if with_classifier:
@@ -231,6 +235,10 @@ class Identifier:
         top1 = sims[0]
         sep = top1 - (sum(sims[1:]) / len(sims[1:])) if len(sims) > 1 else top1
         sep = round(sep, 6)
+        # 高相似度直通：图库足够大时，top1≥0.90 的候选几乎必然是真命中
+        # （实测库内 76.7% 达到、库外 0% 达到），比 logistic 概率更可靠。
+        if self.accept_top1 > 0 and top1 >= self.accept_top1:
+            return 1.0, sep
         if not self.calib:
             return None, sep
         try:

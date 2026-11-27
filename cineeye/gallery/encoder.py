@@ -179,8 +179,12 @@ class ImageEncoder:
         Returns:
             与成功读取的图片对应的 (N,D) 归一化特征矩阵。
         """
-        imgs = []
-        valid: list[Path] = []
+        # 流式分块编码：旧实现先把所有图片读进内存再 encode，10 万张时
+        # 224×224×3 的张量列表会吃掉 20GB+ 内存并触发段错误。这里按
+        # batch_size 逐块读图→编码→释放，内存占用与总量无关。
+        out: list[np.ndarray] = []
+        bs = max(1, int(self.batch_size))
+        buf: list[np.ndarray] = []
         for p in paths:
             q = Path(p)
             if not q.is_absolute() and not q.exists():
@@ -189,9 +193,15 @@ class ImageEncoder:
             if img is None:
                 log.warning("跳过无法读取的图片：%s", q)
                 continue  # 单张损坏不拖垮整批编码
-            imgs.append(img)
-            valid.append(q)
-        return self.encode(imgs)
+            buf.append(img)
+            if len(buf) >= bs:
+                out.append(self.encode(buf))
+                buf.clear()
+        if buf:
+            out.append(self.encode(buf))
+        if not out:
+            return np.zeros((0, self.feature_dim), dtype=np.float32)
+        return np.concatenate(out, axis=0)
 
     def fingerprint(self) -> str:
         """编码器指纹：权重 + 分辨率变化时让索引失效重建。

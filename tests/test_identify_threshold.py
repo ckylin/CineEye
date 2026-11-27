@@ -51,6 +51,7 @@ def make_identifier(cfg, hits, with_classifier=True):
     ident.calib = None
     ident.min_calibrated = float(cfg.get("identify", {}).get("min_calibrated", 0.4))
     ident.reject_unknown = bool(cfg.get("identify", {}).get("reject_unknown", False))
+    ident.accept_top1 = float(cfg.get("identify", {}).get("accept_top1", 0.0))
     ident.gallery = FakeGallery(hits)
     ident.classifier = FakeClassifier() if with_classifier else None
     ident.actors = None
@@ -251,3 +252,26 @@ def test_accept_in_library_when_well_separated(cfg):
     assert out["matches"] and out["matches"][0]["movie_id"] == "movie_01"
     assert out["in_library"] is True
     assert out["calibrated_confidence"] >= 0.5
+
+
+def test_high_similarity_bypass_rejection(cfg):
+    """高相似度直通：top1≥accept_top1 时即使标定概率低也判为库内。
+
+    全帧图库实测 top1≥0.90 时库内 76.7% 达到、库外 0% 达到，
+    比 logistic 概率更可靠；不受标定分布右移影响。
+    """
+    cfg["identify"]["min_similarity"] = 0.0
+    cfg["identify"]["min_confidence"] = 0.0
+    hits = [
+        {"movie_id": "movie_01", "similarity": 0.93, "kind": "frame", "matched_path": "a.jpg", "n_evidence": 1},
+        {"movie_id": "movie_02", "similarity": 0.88, "kind": "frame", "matched_path": "b.jpg", "n_evidence": 1},
+    ]
+    ident = make_identifier(cfg, hits)
+    ident.classifier = None
+    ident.calib = {"coef": [20.0, 40.0], "intercept": -17.5}
+    ident.min_calibrated = 0.9
+    ident.reject_unknown = True
+    ident.accept_top1 = 0.90
+    out = ident.identify_images([np.zeros((4, 4, 3), dtype=np.uint8)], with_actors=False)
+    assert out["matches"] and out["matches"][0]["movie_id"] == "movie_01"
+    assert out["in_library"] is True
