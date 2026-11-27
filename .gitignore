@@ -44,3 +44,6 @@ Thumbs.db
 
 # 日志
 *.log
+
+# 用户上传的临时图片（Web 前台/后台上传）
+data/uploads/
