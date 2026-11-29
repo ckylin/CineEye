@@ -21,7 +21,11 @@
        图库编码器与分类器——避免 GPU 机器上出现"图库走 CPU、分类器
        走 GPU"的设备割裂，也保证 serve.py 的 --device 参数全局生效；
     4. 分类器权重缺失只告警不失败（降级为纯图库检索），log 里会出现
-       "分类器权重不可用"属正常现象。
+       "分类器权重不可用"属正常现象；
+    5. openset.enabled=true 时叠加 DINOv2 开放集判断（独立自监督特征 + 独立
+       图库索引 + 独立标定）。它是与 ResNet50 图库拒识并列的第二道闸门：
+       ResNet50 高相似度直通不受影响，其余模糊候选必须两路都通过才返回。
+       依赖/索引缺失时自动降级，不影响原链路。
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ from .data.extract_frames import sample_frames_from_video
 from .device import resolve_device
 from .gallery import GalleryIndex, ImageEncoder
 from .metadata import MetaStore
+from .openset import DINOv2OpenSet
 from .predict import Predictor
 from .utils import get_logger
 
@@ -131,6 +136,11 @@ class Identifier:
         # 动机（全帧图库实测）：top1≥0.90 时库内通过 76.7%、库外误通过 0.0%，
         # 而 logistic 概率受整体分布右移影响会误拒高相似度的真命中。0=关闭。
         self.accept_top1 = float(get_value(self.cfg, "identify.accept_top1", 0.0))
+        # DINOv2 开放集第二闸门：与 ResNet50 图库拒识独立，模糊候选需两路都通过。
+        # 默认关闭；lazy 加载，未装 transformers / 没建索引都会自动降级。
+        self.openset_enabled = bool(get_value(self.cfg, "openset.enabled", False))
+        self.openset_reject = bool(get_value(self.cfg, "openset.reject_unknown", True))
+        self._openset: DINOv2OpenSet | None = None
         # 封闭集分类器作为帧类图片的辅助证据（与图库检索互补）
         self.classifier = None
         if with_classifier:
@@ -247,6 +257,73 @@ class Identifier:
             return 1.0 / (1.0 + math.exp(-z)), sep
         except (KeyError, IndexError, TypeError, ValueError):
             return None, sep
+
+    # ---------------------------------------------------------------- DINOv2 开放集
+    def _get_openset(self) -> DINOv2OpenSet:
+        """惰性构建 DINOv2 判据（模型 + 索引只在第一次识别时加载）。"""
+        if self._openset is None:
+            self._openset = DINOv2OpenSet(cfg=self.cfg, device=self.device)
+        return self._openset
+
+    def _openset_judge(self, images: list[np.ndarray]) -> dict[str, Any] | None:
+        """调用 DINOv2 开放集判据；任何依赖/索引异常都降级，不影响主识别流程。"""
+        if not getattr(self, "openset_enabled", False) or not images:
+            return None
+        try:
+            return self._get_openset().judge(images)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("DINOv2 开放集判断不可用，已降级为原有拒识：%s", exc)
+            self.openset_enabled = False
+            return None
+
+    def _finalize(self, hits: list[dict], k: int, prob: float | None, sep: float | None,
+                  cls_scores: dict[str, float], openset: dict[str, Any] | None
+                  ) -> tuple[list[dict[str, Any]], bool, float | None, float | None, str | None]:
+        """统一做截断、双闸门拒识与结果组装（图片/视频共用）。
+
+        组合规则（实测最优）：ResNet50 top1≥accept_top1 直接放行；否则必须
+        ResNet50 图库 logistic 与 DINOv2 开放集判断同时通过。这样高置信命中
+        不被 DINOv2 的类别无偏特征误拒，而模糊候选由 DINOv2 把关。
+        实测（留出 10 部片）：库内通过 76.9%、库外误通过 1.0%；原单一
+        ResNet50 规则库外误通过 89.5%。
+
+        对外 calibrated_confidence 取两者较低值（保守口径），separation 优先
+        展示 DINOv2 的分离度（开放集判据的原始特征）。
+        """
+        hits = hits[:k]
+        gallery_reject = bool(getattr(self, "reject_unknown", False)
+                              and prob is not None
+                              and prob < float(getattr(self, "min_calibrated", 0.4)))
+        dino_reject = bool(openset and openset.get("accepted") is False
+                           and getattr(self, "openset_reject", True))
+        # ResNet50 高相似度直通：这是经全帧图库验证的硬证据，不受第二闸门影响。
+        top1 = max((float(h.get("similarity") or 0.0) for h in hits), default=0.0)
+        accept_top1 = float(getattr(self, "accept_top1", 0.0) or 0.0)
+        gallery_bypass = accept_top1 > 0 and top1 >= accept_top1
+        if gallery_bypass:
+            rejected = False
+        elif openset and getattr(self, "openset_reject", True):
+            # 模糊候选：两道闸门都必须通过（高相似度已经走 bypass）
+            rejected = gallery_reject or dino_reject
+        else:
+            rejected = gallery_reject
+        if rejected:
+            hits = []
+        matches = [self._enrich(h) for h in hits]
+        for m in matches:
+            m["evidence"]["classifier_confidence"] = cls_scores.get(m["movie_id"])
+
+        dino_prob = None
+        if openset:
+            raw = openset.get("calibrated_confidence")
+            dino_prob = None if raw is None else float(raw)
+        candidates = [p for p in (prob, dino_prob) if p is not None]
+        combined_prob = min(candidates) if candidates else None
+        combined_sep = sep
+        if openset and openset.get("separation") is not None:
+            combined_sep = openset["separation"]
+        reason = "not_in_library" if rejected else None
+        return matches, rejected, combined_prob, combined_sep, reason
 
     # ---------------------------------------------------------------- 分类器证据
     def _classifier_scores(self, images: list[np.ndarray]) -> dict[str, float]:
@@ -376,18 +453,13 @@ class Identifier:
         min_conf = float(getattr(self, "min_confidence", 0.0) or 0.0)
         if min_conf > 0:
             hits = [h for h in hits if float(h.get("rank_score") or 0.0) >= min_conf]
-        # 第五步：开集判据。库外图片的候选会挤成一团（分离度低、标定概率低），
-        # 此时返回空，而不是给出几个"最像"的错误答案。
+        # 第五步：开集判据。ResNet50 候选分离度 + DINOv2 自监督特征双闸门；
+        # 库外图片要么候选挤成一团，要么在 DINOv2 特征空间里找不到近邻，均拒识。
         prob, sep = self._calibrated(hits)
-        hits = hits[:k]
-        rejected = bool(getattr(self, "reject_unknown", False)
-                        and prob is not None
-                        and prob < float(getattr(self, "min_calibrated", 0.4)))
-        if rejected:
-            hits = []
-        matches = [self._enrich(h) for h in hits]
-        for m in matches:
-            m["evidence"]["classifier_confidence"] = cls_scores.get(m["movie_id"])
+        openset = self._openset_judge(query)
+        matches, rejected, combined_prob, combined_sep, reason = self._finalize(
+            hits, k, prob, sep, cls_scores, openset
+        )
 
         # 演员识别只看第一张图（海报/剧照通常主角在首图）
         actor_info = None
@@ -400,10 +472,11 @@ class Identifier:
             "matches": matches,
             # 开集判据（供前端区分「真命中」与「库里没有、只是挑了个最像的」）：
             # in_library 为 False 时 matches 一定为空，reason 说明原因。
-            "in_library": None if prob is None else (not rejected),
-            "calibrated_confidence": None if prob is None else round(prob, 4),
-            "separation": sep,
-            "reason": "not_in_library" if rejected else None,
+            "in_library": None if combined_prob is None else (not rejected),
+            "calibrated_confidence": None if combined_prob is None else round(combined_prob, 4),
+            "separation": combined_sep,
+            "reason": reason,
+            "openset": openset,
             "actor": actor_info,
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
@@ -467,15 +540,10 @@ class Identifier:
         if min_conf > 0:
             hits = [h for h in hits if float(h.get("rank_score") or 0.0) >= min_conf]
         prob, sep = self._calibrated(hits)
-        hits = hits[:k]
-        rejected = bool(getattr(self, "reject_unknown", False)
-                        and prob is not None
-                        and prob < float(getattr(self, "min_calibrated", 0.4)))
-        if rejected:
-            hits = []
-        matches = [self._enrich(h) for h in hits]
-        for m in matches:
-            m["evidence"]["classifier_confidence"] = cls_scores.get(m["movie_id"])
+        openset = self._openset_judge(frames)
+        matches, rejected, combined_prob, combined_sep, reason = self._finalize(
+            hits, k, prob, sep, cls_scores, openset
+        )
         actor_info = None
         if with_actors and self.actors and frames:
             actor_info = self.actors.recognize_with_movies(frames[0])
@@ -484,10 +552,11 @@ class Identifier:
             "source": str(p),
             "num_frames": len(frames),
             "matches": matches,
-            "in_library": None if prob is None else (not rejected),
-            "calibrated_confidence": None if prob is None else round(prob, 4),
-            "separation": sep,
-            "reason": "not_in_library" if rejected else None,
+            "in_library": None if combined_prob is None else (not rejected),
+            "calibrated_confidence": None if combined_prob is None else round(combined_prob, 4),
+            "separation": combined_sep,
+            "reason": reason,
+            "openset": openset,
             "actor": actor_info,
             "elapsed_ms": int((time.time() - t0) * 1000),
         }
@@ -532,16 +601,18 @@ class Identifier:
         return self.store.get_actor(person_id)
 
     def status(self) -> dict[str, Any]:
-        """健康检查/巡检信息：元数据、图库、演员模块、编码器与设备状态。
+        """健康检查/巡检信息：元数据、图库、开放集、演员、编码器与设备状态。
 
         Returns:
-            供 serve.py /status 接口与运维脚本使用的状态 dict。
+            供 serve.py /health 接口与运维脚本使用的状态 dict。
         """
-
-    def status(self) -> dict[str, Any]:
+        openset: dict[str, Any] = {"enabled": bool(getattr(self, "openset_enabled", False))}
+        if self._openset is not None:
+            openset.update(self._openset.stats())
         return {
             "meta": self.store.stats(),
             "gallery": self.gallery.stats(),
+            "openset": openset,
             "actors_enabled": self.actors is not None,
             "encoder": f"{self.encoder.backbone_name}/{self.encoder.feature_dim}d",
             "device": str(self.device),

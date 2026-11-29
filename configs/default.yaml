@@ -119,6 +119,19 @@ identify:
   min_calibrated: 0.4
   reject_unknown: false              # 默认关闭：需先按自己的数据标定再打开
 
+# ---------------------------------------------------------------- 开放集：DINOv2
+openset:
+  enabled: false                     # 第二道拒识闸门；需先构建 DINOv2 索引并标定
+  reject_unknown: true               # DINOv2 判库外时清空 matches
+  calibration_file: ""               # DINOv2 专用 logistic 标定文件
+  min_calibrated: 0.5
+  accept_top1: 0.0                   # DINOv2 top1 ≥ 此值直通（0=关闭）
+  dino:
+    model_dir: ""                    # 本地 HuggingFace 格式目录；空=facebook/dinov2-small（需联网）
+    index_dir: outputs/dino_openset  # dino_embeddings.npy / dino_meta.json / dino_index.meta.json
+    feature: cls                     # cls / mean；mean 为 patch token 均值，近邻检索常更稳
+    batch_size: 64
+
 # ---------------------------------------------------------------- 扩展：元数据库
 metadata:
   db: outputs/cineeye.db           # SQLite 电影档案库（电影/别名/演员/图片索引）

@@ -37,3 +37,7 @@ matplotlib>=3.8
 seaborn>=0.13
 joblib>=1.3
 pytest>=8.0
+
+# 可选：启用 DINOv2 开放集判断（openset.enabled=true）时才需要。
+# 权重从本地目录加载，不依赖运行时联网；未安装时 /identify 自动降级为原有拒识。
+transformers>=4.40

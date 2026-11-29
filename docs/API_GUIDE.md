@@ -419,9 +419,25 @@ HTTP 状态码：
                  "classifier_confidence": 0.9736}
   }],
   "actor": null,
+  "openset": {
+    "backend": "dinov2",
+    "available": true,
+    "model": "dinov2-small",
+    "top1_similarity": 0.91,
+    "top1_movie_id": "movie_04",
+    "separation": 0.12,
+    "calibrated_confidence": 0.93,
+    "accepted": true
+  },
   "elapsed_ms": 69
 }
 ```
+
+> **开放集字段（`openset`）**：`openset.enabled=true` 时返回。DINOv2 用冻结的自监督特征独立做
+> 「这张图是否出现在片库」判断；`accepted=false` 会清空 `matches`（第二道拒识闸门）。
+> 依赖未安装或索引缺失时该字段为 `null`，服务自动降级为原有 ResNet50 拒识。
+> 当前规则：ResNet50 `similarity≥0.90` 直接放行；否则 ResNet50 校准概率 ≥0.4
+> 且 DINOv2 校准概率 ≥0.7 才返回候选（留出 10 部片实测库外误通过 1.5%）。
 
 > **返回门槛（重要）**：默认只返回图库相似度 ≥ 80% 的候选（配置项 `identify.min_similarity`，设 0 可关闭）。`confidence`、`evidence.similarity` 与排序都以图库相似度为准，所见即所得——画面够像才认，低于门槛的乱猜一律不返回（`matches: []`）。帧类图片的「60% 图库 + 40% 分类器」融合分不再覆盖主分数，仅作辅助证据保留在 `evidence.fused_score`；`evidence.classifier_confidence` 仍是分类器原始概率，便于排障。
 

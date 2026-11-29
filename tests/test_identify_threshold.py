@@ -10,6 +10,7 @@ import pytest
 
 from cineeye.config import load_config
 from cineeye.identify import Identifier
+from cineeye.openset import DINOv2OpenSet
 
 
 class FakeGallery:
@@ -272,6 +273,100 @@ def test_high_similarity_bypass_rejection(cfg):
     ident.min_calibrated = 0.9
     ident.reject_unknown = True
     ident.accept_top1 = 0.90
+    out = ident.identify_images([np.zeros((4, 4, 3), dtype=np.uint8)], with_actors=False)
+    assert out["matches"] and out["matches"][0]["movie_id"] == "movie_01"
+    assert out["in_library"] is True
+
+
+# ---------------------------------------------------------------- DINOv2 开放集
+
+class FakeDINOEncoder:
+    """假 DINO 编码器：返回预置向量，不加载模型。"""
+
+    def __init__(self, vec):
+        self.vec = np.asarray(vec, dtype=np.float32)
+
+    def encode(self, images, *, is_bgr=True):
+        return np.tile(self.vec, (len(images), 1))
+
+
+def make_dino_op(calib=None, accept_top1=0.0):
+    """手工装配 DINOv2OpenSet 的索引状态，绕过模型加载。"""
+    op = DINOv2OpenSet.__new__(DINOv2OpenSet)
+    op.X = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    op.meta = [
+        {"movie_id": "movie_01", "kind": "frame", "path": "a.jpg"},
+        {"movie_id": "movie_02", "kind": "frame", "path": "b.jpg"},
+    ]
+    op.encoder = FakeDINOEncoder([1.0, 0.0])
+    op.calib = calib
+    op.accept_top1 = accept_top1
+    op.min_calibrated = 0.5
+    op.reject_unknown = True
+    return op
+
+
+def test_dino_judge_reports_top1_and_probability(cfg):
+    """DINOv2 判据：top1 / 分离度 / 标定概率与直通逻辑口径正确。"""
+    op = make_dino_op(calib={"coef": [10.0, 10.0], "intercept": -8.0})
+    j = op.judge([np.zeros((4, 4, 3), dtype=np.uint8)])
+    assert j["backend"] == "dinov2"
+    assert j["top1_movie_id"] == "movie_01"
+    assert j["top1_similarity"] == pytest.approx(1.0)
+    assert j["separation"] == pytest.approx(1.0)
+    assert j["calibrated_confidence"] > 0.5
+    assert j["accepted"] is True
+
+
+def test_dino_accept_top1_bypasses_low_calibration(cfg):
+    """高 DINO top1 直通：即使标定系数给出低概率也判库内。"""
+    op = make_dino_op(calib={"coef": [-10.0, -10.0], "intercept": 8.0}, accept_top1=0.9)
+    j = op.judge([np.zeros((4, 4, 3), dtype=np.uint8)])
+    assert j["calibrated_confidence"] == 1.0
+    assert j["accepted"] is True
+
+
+def test_dino_rejection_clears_matches(cfg):
+    """DINOv2 判库外时，即使图库通道给高分也清空 matches。"""
+    cfg["identify"]["min_similarity"] = 0.0
+    cfg["identify"]["min_confidence"] = 0.0
+    hits = [
+        {"movie_id": "movie_01", "similarity": 0.95, "kind": "frame", "matched_path": "a.jpg", "n_evidence": 1},
+    ]
+    ident = make_identifier(cfg, hits, with_classifier=False)
+    ident.openset_enabled = True
+    ident.openset_reject = True
+    ident._openset = type("FakeOpenSet", (), {
+        "judge": lambda self, images: {
+            "backend": "dinov2", "accepted": False, "calibrated_confidence": 0.12,
+            "separation": 0.01, "top1_similarity": 0.8, "top1_movie_id": "movie_02",
+        }
+    })()
+    out = ident.identify_images([np.zeros((4, 4, 3), dtype=np.uint8)], with_actors=False)
+    assert out["matches"] == []
+    assert out["in_library"] is False
+    assert out["reason"] == "not_in_library"
+    assert out["openset"]["accepted"] is False
+    assert out["calibrated_confidence"] == pytest.approx(0.12)
+
+
+def test_dino_rejection_does_not_block_gallery_bypass(cfg):
+    """ResNet50 高相似度直通：DINOv2 判库外也不能把铁证命中拒掉。"""
+    cfg["identify"]["min_similarity"] = 0.0
+    cfg["identify"]["min_confidence"] = 0.0
+    hits = [
+        {"movie_id": "movie_01", "similarity": 0.95, "kind": "frame", "matched_path": "a.jpg", "n_evidence": 1},
+    ]
+    ident = make_identifier(cfg, hits, with_classifier=False)
+    ident.accept_top1 = 0.9
+    ident.openset_enabled = True
+    ident.openset_reject = True
+    ident._openset = type("FakeOpenSet", (), {
+        "judge": lambda self, images: {
+            "backend": "dinov2", "accepted": False, "calibrated_confidence": 0.1,
+            "separation": 0.01, "top1_similarity": 0.7, "top1_movie_id": "movie_02",
+        }
+    })()
     out = ident.identify_images([np.zeros((4, 4, 3), dtype=np.uint8)], with_actors=False)
     assert out["matches"] and out["matches"][0]["movie_id"] == "movie_01"
     assert out["in_library"] is True
