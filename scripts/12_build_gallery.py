@@ -8,21 +8,31 @@
     # 从元数据库登记的图片构建（推荐，先跑 11_import_metadata.py）
     python scripts/12_build_gallery.py
 
-    # 全量重建（换了模型或编码器时）
-    python scripts/12_build_gallery.py --rebuild
+    # 全量重建（换了模型或编码器时）；--with-dino 让 DINOv2 开放集索引同步重建
+    python scripts/12_build_gallery.py --rebuild --with-dino
 
     # 追加一个目录下的图片作为指定类型
     python scripts/12_build_gallery.py --add-dir data/posters/电影名 --kind poster --movie-id movie_01
 
-    # 查看索引状态
-    python scripts/12_build_gallery.py --stats
+    # 查看索引状态（--with-dino 连 DINOv2 索引一起打印，用于确认两套索引同源）
+    python scripts/12_build_gallery.py --stats --with-dino
 
 输入/输出：
     读取：outputs/cineeye.db 里登记的图片路径（默认模式）、或 --add-dir 指定的目录；
           outputs/checkpoints/best.pt（复用训练好的主干做编码器）
     输出：outputs/gallery/embeddings.npy（N×D，已 L2 归一化）、
           outputs/gallery/meta.json（逐行对应的 movie_id/kind/path）、
-          outputs/gallery/index.meta.json（维度、条数、编码器指纹、更新时间）
+          outputs/gallery/index.meta.json（维度、条数、编码器指纹、更新时间）；
+          --with-dino 时额外写 outputs/dino_openset/ 下同构的三个文件。
+
+两套索引为什么要同步
+--------------------
+ResNet 图库（主检索）与 DINOv2 索引（开放集判据）是**两个互不相干的向量空间**，
+但都必须基于同一批图片。换了 best.pt 只重建 ResNet、不重建 DINO，DINO 通道就会
+拿新模型的查询向量去比旧模型的库向量，相似度整体失真却不会报错；反之亦然。
+--with-dino 以 ResNet 索引重建后的实际行集合为准去编码 DINO，保证两套索引行集合
+完全一致。DINO 侧没有增量能力，记录集合或指纹一变就整体重编码，因此该参数是
+幂等的：已经是最新时直接跳过，重复执行没有副作用。
 
 增量索引原理（运维必须懂这一条）：
     GalleryIndex.add() 会先用「(movie_id, kind, path) 三元组」做集合比对，
@@ -65,6 +75,8 @@ def main() -> None:
     p.add_argument("--kind", default="poster", help="追加图片的类型（配合 --add-dir）")
     p.add_argument("--movie-id", default=None, help="追加图片所属电影（配合 --add-dir）")
     p.add_argument("--stats", action="store_true", help="只打印索引状态")
+    p.add_argument("--with-dino", action="store_true",
+                   help="同步构建 DINOv2 开放集索引（两套索引必须基于同一批图片）")
     p.add_argument("--limit", type=int, default=0, help="最多处理图片数（0=不限），用于快速验证")
     args = p.parse_args()
 
@@ -73,9 +85,14 @@ def main() -> None:
     index = GalleryIndex(cfg=cfg)
 
     if args.stats:
-        # 只读操作：不解编码器、不改文件，可随时执行（巡检用）
+        # 只读操作：不解编码器、不改文件，可随时执行（巡检用）。
+        # DINOv2OpenSet 构造只读索引文件，不加载模型，所以带上 --with-dino 也很轻。
         import json
-        print(json.dumps(index.stats(), ensure_ascii=False, indent=2))
+        stats = index.stats()
+        if args.with_dino:
+            from cineeye.openset import DINOv2OpenSet
+            stats["dino_openset"] = DINOv2OpenSet(cfg=cfg).stats()
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
         return
 
     if args.add_dir:
@@ -110,6 +127,19 @@ def main() -> None:
     import json
     print(f"\n处理完成：新增 {added} 张")
     print(json.dumps(index.stats(), ensure_ascii=False, indent=2))
+
+    if args.with_dino:
+        # 以 ResNet 索引重建后的**实际行集合**为准：读不出的图片在 ResNet 侧已被
+        # 过滤掉，DINO 若还用原始 records 就会多出几行，两套索引从此行集合分叉。
+        from cineeye.openset import DINOv2OpenSet
+        dino = DINOv2OpenSet(cfg=cfg)
+        dino_records = [
+            {"movie_id": m["movie_id"], "kind": m.get("kind", "frame"), "path": m["path"]}
+            for m in index.meta
+        ]
+        n = dino.build(dino_records, force=args.rebuild)
+        print(f"\nDINOv2 索引：{n} 张（与图库 {'一致' if n == len(index.meta) else '不一致，请检查上方告警'}）")
+        print(json.dumps(dino.stats(), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

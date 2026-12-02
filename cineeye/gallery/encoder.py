@@ -170,38 +170,55 @@ class ImageEncoder:
         norms = np.linalg.norm(X, axis=1, keepdims=True) + 1e-9
         return X / norms
 
-    def encode_paths(self, paths: list[str | Path]) -> np.ndarray:
+    def encode_paths(self, paths: list[str | Path]) -> tuple[np.ndarray, list[int]]:
         """按路径批量读图并编码；读不出的图片跳过并告警。
+
+        返回值与 DINOv2Encoder.encode_paths 保持同一契约：只返回成功读取的
+        图片特征，并额外给出它们在入参里的原始下标。调用方必须用下标同步过滤
+        元数据，否则「少编码了几张」会变成「后面所有行的电影归属整体错位」——
+        旧版只返回矩阵，GalleryIndex.add 却按入参个数去索引，图库里有坏图时
+        直接 IndexError 越界。
 
         Args:
             paths: 图片路径列表（相对路径回退项目根解析）。
 
         Returns:
-            与成功读取的图片对应的 (N,D) 归一化特征矩阵。
+            (features, valid_indices)：features 为 (N,D) 归一化特征，N 只统计
+            成功读取的图片；valid_indices 为其在 paths 中的原始下标。
         """
         # 流式分块编码：旧实现先把所有图片读进内存再 encode，10 万张时
         # 224×224×3 的张量列表会吃掉 20GB+ 内存并触发段错误。这里按
         # batch_size 逐块读图→编码→释放，内存占用与总量无关。
         out: list[np.ndarray] = []
+        valid: list[int] = []
         bs = max(1, int(self.batch_size))
         buf: list[np.ndarray] = []
-        for p in paths:
+        buf_idx: list[int] = []
+
+        def flush() -> None:
+            if not buf:
+                return
+            out.append(self.encode(buf))
+            valid.extend(buf_idx)  # 编码成功才登记下标，与写入位置严格对应
+            buf.clear()
+            buf_idx.clear()
+
+        for i, p in enumerate(paths):
             q = Path(p)
             if not q.is_absolute() and not q.exists():
                 q = ROOT / q
             img = imread_unicode(q)
             if img is None:
                 log.warning("跳过无法读取的图片：%s", q)
-                continue  # 单张损坏不拖垮整批编码
+                continue  # 单张损坏不拖垮整批编码，由 valid 下标让上层同步过滤
             buf.append(img)
+            buf_idx.append(i)
             if len(buf) >= bs:
-                out.append(self.encode(buf))
-                buf.clear()
-        if buf:
-            out.append(self.encode(buf))
+                flush()
+        flush()
         if not out:
-            return np.zeros((0, self.feature_dim), dtype=np.float32)
-        return np.concatenate(out, axis=0)
+            return np.zeros((0, self.feature_dim), dtype=np.float32), []
+        return np.concatenate(out, axis=0), valid
 
     def fingerprint(self) -> str:
         """编码器指纹：权重 + 分辨率变化时让索引失效重建。

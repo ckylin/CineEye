@@ -23,10 +23,14 @@
        多进程部署（gunicorn -w N）会各加载一份，注意显存/内存翻倍。
     2. _DEVICE 必须透传给 Identifier，否则 GPU 机器上会出现
        「分类器在 GPU、图库编码在 CPU」的设备割裂，速度慢一半。
-    3. 请求体上限由环境变量 CINEYE_MAX_BODY_MB 控制（默认 64MB）；
+    3. 请求体上限由环境变量 CINEYE_MAX_BODY_MB 控制（默认 256MB）；
        base64 会把图片体积放大 ~33%，大图/多图请求要相应调大。
     4. 本机 /tmp 与 /dev/shm 只有 10MB，视频解码等临时写入需依赖
        TMPDIR 指向项目 .tmp（由上层脚本设置），不要在此处解压大文件。
+    5. 惰性单例都在 _INIT_LOCK 下做双重检查构造；CINEYE_ADMIN_TOKEN 设置后，
+       所有 /admin/* API 需要 X-CineEye-Token（/admin 页面本身不拦）。
+    6. 对外暴露时改 CINEYE_CORS_ORIGIN 为来源白名单，并用 CINEYE_ALLOWED_ROOTS
+       收紧 path 入参可访问的目录；默认值只适合本机/内网。
 
 基础接口（封闭集分类）：
     GET  /health    健康检查
@@ -57,10 +61,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import tempfile
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -71,6 +78,7 @@ import numpy as np
 
 from .assets import AssetStore, load_tag_schema
 from .config import ROOT, get_value, load_config
+from .config import path as cfg_path
 from .predict import Predictor
 from .utils import ensure_dir, get_logger, imread_unicode
 
@@ -83,17 +91,107 @@ _PREDICTOR: Predictor | None = None
 _IDENTIFIER = None  # cineeye.identify.Identifier，惰性初始化
 _ACTOR_REC = None   # cineeye.actors.ActorRecognizer，演员识别独立单例（不依赖 best.pt）
 _DEVICE: str | None = None  # 启动参数 --device，供惰性初始化的 Identifier 复用
+_CONFIG_PATH: str | None = None  # 启动参数 --config，后台任务默认沿用它
 _CFG: dict | None = None  # 启动参数 --config 加载的配置，供惰性初始化的各服务复用（保证自定义数据目录生效）
 # Web 管理后台的三个单例：资产库、任务管理器、前端静态目录
 _ASSET_STORE: AssetStore | None = None
 _JOB_MANAGER = None
 _STATIC_DIR = ROOT / "static"  # Vite 构建产物输出目录（见 web/vite.config.js）
 # 请求体硬上限：先于 rfile.read() 校验，防止超大 POST 把内存吃光（简单 DoS 防护）。
-# 默认 64MB，可按部署需要调 CINEYE_MAX_BODY_MB；视频上传走 base64 时会放大 ~33%，
-# 大视频建议用 /admin/upload 的 multipart 分片走流式接口（见 _handle_admin_upload）。
+# 默认 256MB（base64 会把文件放大约 33%，大素材上传需要放得下），
+# 可按部署需要调 CINEYE_MAX_BODY_MB；超大视频建议走 /admin/upload 的 path 登记方式。
 _MAX_BODY = int(os.environ.get("CINEYE_MAX_BODY_MB", "256")) * 1024 * 1024
 # 上传文件大小上限（默认 2GiB，环境变量 CINEYE_MAX_UPLOAD_MB）
 _MAX_UPLOAD = int(os.environ.get("CINEYE_MAX_UPLOAD_MB", "2048")) * 1024 * 1024
+# 惰性单例初始化锁：ThreadingHTTPServer 每个请求一个线程，冷启动若并发命中
+# 扩展接口，多个线程会各自 new 一个 Identifier，把 14 万帧图库（约 1.1GB）
+# 与模型重复加载 N 份，内存/显存翻倍甚至 OOM，SQLite 也会被并发建表。
+# 用 RLock：构造过程里若回调另一个 get_* 不会自锁死。
+_INIT_LOCK = threading.RLock()
+# 可选管理接口鉴权：默认关闭（保持内网单机零配置）。设置 CINEYE_ADMIN_TOKEN 后，
+# 所有 /admin/* 请求必须带 X-CineEye-Token 或 Authorization: Bearer <token>。
+# CORS 仍为 *，但没有 token 的第三方页面无法触发训练/上传/改标签。
+_ADMIN_TOKEN = os.environ.get("CINEYE_ADMIN_TOKEN", "")
+# CORS 来源：默认 "*" 方便本机/内网页面直连；对外暴露时用 CINEYE_CORS_ORIGIN
+# 指定逗号分隔的白名单（如 "https://cineeye.example.com"）。命中白名单才回显
+# 该 Origin 并加 Vary，未命中则不下发 CORS 头，浏览器会拦掉跨域读取。
+_CORS_ORIGIN = os.environ.get("CINEYE_CORS_ORIGIN", "*").strip()
+# /admin/upload 用 path 登记素材时允许访问的目录。默认 = 项目根 + 工作目录 +
+# 配置里声明的数据目录；可用 CINEYE_ALLOWED_ROOTS（os.pathsep 分隔）整体覆盖。
+# 不加限制时，任何能调管理接口的人都能让服务读取本机任意文件（如 ~/.ssh/id_rsa）
+# 并复制进素材库，属于典型的任意文件读取。
+_ALLOWED_ROOTS: list[Path] | None = None
+
+
+def _cors_headers(origin: str | None) -> dict[str, str]:
+    """按 CINEYE_CORS_ORIGIN 生成 CORS 响应头。
+
+    "*" 表示全放开（内网/本机模式）；白名单模式下只回显命中来源，
+    避免任意站点借用户浏览器读取推理结果或触发管理操作。
+    """
+    if not _CORS_ORIGIN or _CORS_ORIGIN == "*":
+        return {"Access-Control-Allow-Origin": "*"}
+    allowed = [o.strip() for o in _CORS_ORIGIN.split(",") if o.strip()]
+    if origin and origin in allowed:
+        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    return {}
+
+
+def _allowed_roots() -> list[Path]:
+    """计算 path 入参允许访问的根目录列表（首次调用后缓存）。"""
+    global _ALLOWED_ROOTS
+    if _ALLOWED_ROOTS is not None:
+        return _ALLOWED_ROOTS
+    raw = os.environ.get("CINEYE_ALLOWED_ROOTS", "").strip()
+    if raw:
+        candidates = [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
+    else:
+        candidates = [ROOT, Path.cwd()]
+        if _CFG:
+            # 只认服务端配置里显式声明的目录，不接受请求方自定义
+            for key in ("data.root", "data.videos_dir", "data.frames_dir",
+                        "train.output_dir", "gallery.dir", "actors.data_dir",
+                        "actors.reference_dir", "openset.dino.index_dir"):
+                value = get_value(_CFG, key, "")
+                if value:
+                    candidates.append(Path(str(value)))
+    roots: list[Path] = []
+    for c in candidates:
+        try:
+            rp = (c if c.is_absolute() else ROOT / c).resolve()
+        except OSError:
+            continue
+        if rp not in roots:
+            roots.append(rp)
+    _ALLOWED_ROOTS = roots
+    return roots
+
+
+def _admin_authorized(headers) -> bool:
+    """校验管理接口 token；未配置 token 时直接放行（向后兼容）。"""
+    if not _ADMIN_TOKEN:
+        return True
+    supplied = headers.get("X-CineEye-Token") or ""
+    if not supplied:
+        auth = headers.get("Authorization") or ""
+        if auth.startswith("Bearer "):
+            supplied = auth[7:]
+    # 定长时间比较，避免按字节逐个短路造成的计时侧信道
+    return hmac.compare_digest(supplied.strip(), _ADMIN_TOKEN)
+
+
+def _int_param(qs: dict, key: str, default: int, *,
+               minimum: int = 0, maximum: int = 10_000) -> int:
+    """把 query string 参数解析成受控整数，挡住负数、非数字与超大分页。
+
+    负数 limit 在 SQLite 里等价于「不限制」，一次拉全表可能把服务内存打满；
+    因此在路由层统一钳制到 [minimum, maximum]。
+    """
+    try:
+        value = int((qs.get(key) or [str(default)])[0])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} 必须是整数") from exc
+    return min(max(value, minimum), maximum)
 
 
 def get_predictor() -> Predictor:
@@ -112,9 +210,10 @@ def init_predictor(checkpoint: str | Path | None = None, cfg: dict | None = None
     _CFG 保存 main() 传入的配置：让惰性初始化的 Identifier/AssetStore/ActorRecognizer
     也遵循 --config（否则它们会各读 default.yaml，导致自定义数据目录下图库/档案走错路径）。
     """
-    global _PREDICTOR, _DEVICE, _CFG
+    global _PREDICTOR, _DEVICE, _CFG, _ALLOWED_ROOTS
     _DEVICE = device
     _CFG = cfg
+    _ALLOWED_ROOTS = None  # 配置换了，允许目录要按新配置重算
     _PREDICTOR = Predictor(checkpoint=checkpoint, cfg=cfg, device=device)
     return _PREDICTOR
 
@@ -138,12 +237,14 @@ def get_actor_recognizer():
     """
     global _ACTOR_REC
     if _ACTOR_REC is None:
-        from .actors import ActorRecognizer
-        cfg = _effective_cfg()
-        if _DEVICE:
-            from .config import set_value
-            set_value(cfg, "train.device", _DEVICE)
-        _ACTOR_REC = ActorRecognizer(cfg=cfg)
+        with _INIT_LOCK:
+            if _ACTOR_REC is None:  # 双重检查：等锁期间可能已被别的线程建好
+                from .actors import ActorRecognizer
+                cfg = _effective_cfg()
+                if _DEVICE:
+                    from .config import set_value
+                    set_value(cfg, "train.device", _DEVICE)
+                _ACTOR_REC = ActorRecognizer(cfg=cfg)
     return _ACTOR_REC
 
 
@@ -157,8 +258,10 @@ def get_identifier():
     """
     global _IDENTIFIER
     if _IDENTIFIER is None:
-        from .identify import Identifier
-        _IDENTIFIER = Identifier(cfg=_effective_cfg(), device=_DEVICE)
+        with _INIT_LOCK:
+            if _IDENTIFIER is None:
+                from .identify import Identifier
+                _IDENTIFIER = Identifier(cfg=_effective_cfg(), device=_DEVICE)
     return _IDENTIFIER
 
 
@@ -172,16 +275,34 @@ def get_asset_store() -> AssetStore:
     """Web 后台资产库单例（惰性）。独立于电影模型，后台管理不依赖 best.pt。"""
     global _ASSET_STORE
     if _ASSET_STORE is None:
-        _ASSET_STORE = AssetStore(cfg=_effective_cfg())
+        with _INIT_LOCK:
+            if _ASSET_STORE is None:
+                _ASSET_STORE = AssetStore(cfg=_effective_cfg())
     return _ASSET_STORE
 
 
 def get_job_manager():
-    """Web 后台异步任务管理器单例（惰性）。"""
+    """Web 后台异步任务管理器单例（惰性）。
+
+    任务库跟元数据库共用一个 SQLite（--config 指定的 metadata.db），
+    并把服务端启动配置作为默认训练配置：后台点「重建图库/训练」时
+    不会悄悄退回 configs/default.yaml，跑到另一份数据上。
+    """
     global _JOB_MANAGER
     if _JOB_MANAGER is None:
-        from .jobs import JobManager
-        _JOB_MANAGER = JobManager()
+        with _INIT_LOCK:
+            if _JOB_MANAGER is None:
+                from .jobs import JobManager
+                cfg = _effective_cfg()
+                try:
+                    db_path = cfg_path(cfg, "metadata.db")
+                except KeyError:
+                    db_path = None
+                _JOB_MANAGER = JobManager(
+                    db_path=db_path,
+                    default_config=_CONFIG_PATH,
+                    cfg=cfg,
+                )
     return _JOB_MANAGER
 
 
@@ -203,14 +324,26 @@ def _decode_image_base64(data: str) -> np.ndarray:
 
 
 def _resolve_path(p: str) -> Path:
-    """把请求里的相对路径按项目根目录展开；支持 ~。
+    """把请求里的相对路径按项目根目录展开，并限制在允许目录内。
 
-    服务端只接受本机路径（内网工具性质），不做 URL 抓取，避免 SSRF。
+    Returns:
+        解析后的绝对路径（可能不存在，由调用方判断）。
+
+    Raises:
+        PermissionError: 路径落在允许目录之外（防止借服务读取任意本机文件）。
+
+    服务端只接受本机路径（内网工具性质），不做 URL 抓取，避免 SSRF；
+    允许范围见 ``_allowed_roots``（项目根 / 配置数据目录 / 环境变量覆盖）。
     """
     path = Path(p).expanduser()
     if not path.is_absolute():
         path = ROOT / path
-    return path
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root) for root in _allowed_roots()):
+        raise PermissionError(
+            f"路径不在允许目录内：{p}；允许范围：{[str(r) for r in _allowed_roots()]}"
+        )
+    return resolved
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -235,9 +368,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         # Content-Length 必须准确：Keep-Alive 下浏览器按它判断响应结束
-        self.send_header("Access-Control-Allow-Origin", "*")
+        for key, value in _cors_headers(self.headers.get("Origin")).items():
+            self.send_header(key, value)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, X-CineEye-Token, Authorization")
         self.end_headers()
         self.wfile.write(body)
 
@@ -279,13 +414,16 @@ class Handler(BaseHTTPRequestHandler):
         """
         if not _STATIC_DIR.exists():
             return False
+        static_root = _STATIC_DIR.resolve()
         rel = unquote(rel).lstrip("/")
         if rel in ("", "admin", "index.html"):
-            target = _STATIC_DIR / "index.html"
+            target = static_root / "index.html"
         else:
-            target = (_STATIC_DIR / rel).resolve()
-            # 防目录穿越：解析后的真实路径必须在静态目录内
-            if not str(target).startswith(str(_STATIC_DIR.resolve())):
+            target = (static_root / rel).resolve()
+            # 防目录穿越：必须用路径语义判断。旧实现用 str.startswith(静态目录)，
+            # 形如 "../static-evil/x" 的同前缀兄弟目录会被误判为合法；
+            # Windows 上大小写差异还会把合法路径误判为 403。
+            if not target.is_relative_to(static_root):
                 self._error(403, "禁止访问")
                 return True
         if not target.is_file() and "." not in Path(rel).name:
@@ -297,7 +435,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        for key, value in _cors_headers(self.headers.get("Origin")).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
         return True
@@ -322,6 +461,11 @@ class Handler(BaseHTTPRequestHandler):
         # 统一去掉结尾斜杠，让 /movies/ 与 /movies 走同一分支（根路径单独兜底）
         raw_path = parsed.path
         path = raw_path.rstrip("/") or "/"
+        # 只拦管理 API（/admin/xxx），不拦 /admin 页面本身——浏览器导航无法带
+        # 自定义请求头，页面要能打开，再由前端 JS 带 token 调接口。
+        if path.startswith("/admin/") and not _admin_authorized(self.headers):
+            self._error(401, "管理接口需要 token：请带 X-CineEye-Token 请求头")
+            return
         try:
             # 前端页面优先：已构建静态产物时，/ 和 /admin 及 /assets/* 走静态托管
             if path in ("/", "/admin") or path.startswith("/assets/"):
@@ -346,8 +490,8 @@ class Handler(BaseHTTPRequestHandler):
                     purpose=(qs.get("purpose") or [None])[0],
                     q=(qs.get("q") or [None])[0],
                     status=(qs.get("status") or ["active"])[0],
-                    limit=int((qs.get("limit") or ["100"])[0]),
-                    offset=int((qs.get("offset") or ["0"])[0]),
+                    limit=_int_param(qs, "limit", 100, minimum=1, maximum=500),
+                    offset=_int_param(qs, "offset", 0, maximum=1_000_000),
                 ))
             elif path.startswith("/admin/assets/"):
                 aid = path[len("/admin/assets/"):]
@@ -359,8 +503,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/admin/tasks":
                 qs = parse_qs(parsed.query)
                 self._ok({"tasks": get_job_manager().list(
-                    limit=int((qs.get("limit") or ["50"])[0]),
-                    offset=int((qs.get("offset") or ["0"])[0]))})
+                    limit=_int_param(qs, "limit", 50, minimum=1, maximum=500),
+                    offset=_int_param(qs, "offset", 0, maximum=1_000_000))})
             elif path.startswith("/admin/tasks/"):
                 tid = path[len("/admin/tasks/"):]
                 task = get_job_manager().get(tid)
@@ -393,13 +537,13 @@ class Handler(BaseHTTPRequestHandler):
                 q = (parse_qs(parsed.query).get("q") or [""])[0]
                 if not q:
                     raise ValueError("需要提供查询参数 q")
-                limit = int((parse_qs(parsed.query).get("top_k") or ["10"])[0])
+                limit = _int_param(parse_qs(parsed.query), "top_k", 10, minimum=1, maximum=100)
                 self._ok({"query": q, "results": get_identifier().search_movies(q, top_k=limit)})
             elif path == "/movies":
                 # 分页列举；total 单独查一次 count，前端才能算页码
                 qs = parse_qs(parsed.query)
-                limit = int((qs.get("limit") or ["100"])[0])
-                offset = int((qs.get("offset") or ["0"])[0])
+                limit = _int_param(qs, "limit", 100, minimum=1, maximum=500)
+                offset = _int_param(qs, "offset", 0, maximum=1_000_000)
                 ident = get_identifier()
                 self._ok({"total": ident.store.count_movies(),
                           "movies": ident.list_movies(limit=limit, offset=offset)})
@@ -414,7 +558,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/actors":
                 # 演员名册：persons 表 + 当前识别器状态（模型是否加载、支持哪些人）
                 rec = get_actor_recognizer()
-                limit = int((parse_qs(parsed.query).get("limit") or ["100"])[0])
+                limit = _int_param(parse_qs(parsed.query), "limit", 100, minimum=1, maximum=500)
                 actors = rec.store.list_actors(limit=limit)
                 self._ok({"total": len(actors), "actors": actors,
                           "recognizer": rec.status()})
@@ -449,6 +593,9 @@ class Handler(BaseHTTPRequestHandler):
         FileNotFoundError→404（路径写了但文件不存在）、其余→500。
         """
         path = urlparse(self.path).path.rstrip("/")
+        if path.startswith("/admin/") and not _admin_authorized(self.headers):
+            self._error(401, "管理接口需要 token：请带 X-CineEye-Token 请求头")
+            return
         try:
             data = self._read_json()
             if path in ("/predict", "/predict/image"):
@@ -491,6 +638,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, "未知接口")
         except ValueError as exc:
             self._error(400, str(exc))
+        except PermissionError as exc:
+            self._error(403, str(exc))
         except FileNotFoundError as exc:
             self._error(404, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -500,6 +649,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:  # noqa: N802
         """PATCH /admin/assets/{id}：补标/改标，走与 POST 相同的 update 逻辑。"""
         path = urlparse(self.path).path.rstrip("/")
+        if path.startswith("/admin/") and not _admin_authorized(self.headers):
+            self._error(401, "管理接口需要 token：请带 X-CineEye-Token 请求头")
+            return
         try:
             if path.startswith("/admin/assets/"):
                 aid = path[len("/admin/assets/"):]
@@ -617,7 +769,12 @@ class Handler(BaseHTTPRequestHandler):
                 path = _resolve_path(str(item))
                 if not path.exists():
                     raise FileNotFoundError(f"图片不存在：{path}")
-                images.append(imread_unicode(path))
+                img = imread_unicode(path)
+                if img is None:
+                    # 文件存在但不是可解码图片；不校验会把 None 送进编码器，
+                    # 变成一次含糊的 500。这里明确 400 并点名文件。
+                    raise ValueError(f"图片无法解码：{path}")
+                images.append(img)
                 sources.append(str(item))
         if not images:
             raise ValueError("需要提供 image / images / image_base64 / video 之一")
@@ -727,10 +884,18 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(tags, dict):
             raise ValueError("tags 必须是对象")
         store = get_asset_store()
-        upload_dir = ROOT / "data" / "uploads"
+        # 上传落盘目录跟配置的数据根走：生产数据在 CineEye_data 时，
+        # 写死 ROOT/data/uploads 会把素材散落到代码仓库里（备份/清理都会漏）。
+        try:
+            upload_root = cfg_path(_effective_cfg(), "data.root", mkdir=True)
+        except KeyError:  # 极简配置没写 data.root 时退回仓库 data/
+            upload_root = ROOT / "data"
+        upload_dir = upload_root / "uploads"
 
         if data.get("path"):
-            # 服务端已有文件：直接登记（路径仅相对项目根，拒绝越界）
+            # 服务端已有文件：直接登记。_resolve_path 会把路径限制在
+            # 项目根 / 配置声明的数据目录内（可用 CINEYE_ALLOWED_ROOTS 覆盖），
+            # 防止调用方借服务权限读取任意本机文件。
             src = _resolve_path(str(data["path"]))
             if not src.exists():
                 raise FileNotFoundError(f"文件不存在：{src}")
@@ -752,7 +917,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(blob) > _MAX_UPLOAD:
                 raise ValueError(f"文件超过 {_MAX_UPLOAD // 1024 // 1024}MB 上传上限")
             # 用内容 sha256 前 16 位命名，天然去重；扩展名取文件名/ data URL 提示
-            digest = __import__("hashlib").sha256(blob).hexdigest()[:16]
+            digest = hashlib.sha256(blob).hexdigest()[:16]
             name = str(data.get("file_name") or "upload")
             ext = Path(name).suffix.lower() or (f".{ext_hint}" if ext_hint else ".bin")
             ensure_dir(upload_dir)
@@ -805,6 +970,8 @@ def main() -> None:
                     help="启动时预热扩展服务（电影档案检索 / 别名搜索 / 演员识别）")
     args = ap.parse_args()
 
+    global _CONFIG_PATH
+    _CONFIG_PATH = args.config
     cfg = load_config(args.config)
     init_predictor(args.checkpoint, cfg=cfg, device=args.device)
     # Web 后台不依赖电影模型，但同样在启动时把两个单例建好（建表/恢复中断任务，
@@ -815,8 +982,11 @@ def main() -> None:
         # 预热：把 Identifier 的首次构建（图库向量 + 元数据库 + 演员库）搬到启动阶段，
         # 避免第一个 /identify 请求等十几秒甚至超时。
         from .identify import Identifier
-        init_identifier(Identifier(cfg=cfg, device=args.device))
-        log.info("扩展服务已预热：图库检索 / 元数据库 / 演员识别")
+        ident = Identifier(cfg=cfg, device=args.device)
+        init_identifier(ident)
+        # DINOv2 模型与索引也是惰性加载的，不预热会让首个 /identify 等十几秒
+        ident.warmup()
+        log.info("扩展服务已预热：图库检索 / 元数据库 / 演员识别 / DINOv2 开放集")
 
     # ThreadingHTTPServer：每个请求一个线程。推理本身是 CPU/GPU 密集但调用的是
     # torch 内部并行，GIL 影响有限；小并发下比单线程 HTTPServer 体验好很多。

@@ -1,10 +1,17 @@
 // 统一后端请求封装：所有接口返回 {ok, data, error} 包络，这里拆包并在失败时抛错。
-// 同源部署：前端与后端同端口（8080），无需配置 baseURL；dev 模式靠 vite proxy 转发。
+// 同源部署：前端与后端同端口，无需配置 baseURL；dev 模式靠 vite proxy 转发。
 const BASE = ''
+// 服务端设置 CINEYE_ADMIN_TOKEN 后，管理接口要求带 token。浏览器控制台执行
+// localStorage.setItem('cineeye_admin_token', '<token>') 一次即可，无需改代码。
+const ADMIN_TOKEN_KEY = 'cineeye_admin_token'
 
 async function request(path, options = {}) {
   const { method = 'GET', body, ...rest } = options
   const headers = { ...(rest.headers || {}) }
+  if (path.startsWith('/admin')) {
+    const token = localStorage.getItem(ADMIN_TOKEN_KEY)
+    if (token) headers['X-CineEye-Token'] = token
+  }
   let payload = body
   if (body !== undefined && !(body instanceof FormData)) {
     headers['Content-Type'] = 'application/json'
@@ -21,6 +28,10 @@ async function request(path, options = {}) {
     json = await resp.json()
   } catch (e) {
     throw new Error(`响应不是合法 JSON（HTTP ${resp.status}）`)
+  }
+  if (resp.status === 401 && path.startsWith('/admin')) {
+    throw new Error('管理接口需要 token：请在浏览器控制台执行 ' +
+      'localStorage.setItem("cineeye_admin_token", "<服务端 CINEYE_ADMIN_TOKEN>") 后刷新')
   }
   if (!resp.ok || json.ok === false) {
     throw new Error(json.error || `请求失败（HTTP ${resp.status}）`)

@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,7 @@ class DINOv2OpenSet:
         self.X: np.ndarray | None = None
         self.meta: list[dict[str, Any]] = []
         self._path_norm: np.ndarray | None = None
+        self._fp_checked = False  # 指纹只校验一次，避免每次取编码器都告警一遍
         self.calib: dict | None = None
         calib_path = get_value(cfg, "openset.calibration_file", "")
         if calib_path:
@@ -200,45 +202,164 @@ class DINOv2OpenSet:
 
     # ---------------------------------------------------------------- 索引
     def _load(self) -> None:
-        if self.emb_path.exists() and self.meta_path.exists():
-            self.X = np.load(self.emb_path).astype(np.float32)
-            self.meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        """加载 DINOv2 索引，并校验「向量行数 = 元数据条数」。
+
+        与 ResNet 图库索引同一口径：两个文件必须成对且逐行对应。旧实现只要
+        文件存在就 load，一旦重建被中断或手工替换了其中一个文件，检索时
+        self.meta[j] 会指向另一张图，表现为「判定能过但报出的片子不对」，
+        且全程无报错。这里直接 fail fast，让运维重建，而不是静默错位。
+        """
+        has_emb, has_meta = self.emb_path.exists(), self.meta_path.exists()
+        if has_emb and has_meta:
+            X = np.load(self.emb_path).astype(np.float32)
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            if X.ndim != 2:
+                raise ValueError(f"DINOv2 索引损坏：dino_embeddings.npy 应为二维矩阵，实际 shape={X.shape}")
+            if X.shape[0] != len(meta):
+                raise ValueError(
+                    f"DINOv2 索引损坏：dino_embeddings.npy 有 {X.shape[0]} 行，"
+                    f"dino_meta.json 有 {len(meta)} 条；两者必须一一对应。"
+                    "请重建索引（scripts/12_build_gallery.py --rebuild --with-dino）"
+                )
+            self.X, self.meta = X, meta
             self._path_norm = None
-            log.info("DINOv2 索引已加载：%d 张 / %d 维", len(self.meta),
-                     self.X.shape[1] if self.X.ndim == 2 else 0)
+            self._check_fingerprint()
+            log.info("DINOv2 索引已加载：%d 张 / %d 维", len(self.meta), self.X.shape[1])
         else:
+            if has_emb != has_meta:
+                log.warning("DINOv2 索引文件缺一半（dino_embeddings.npy / dino_meta.json），"
+                            "按空索引处理，请重建")
             log.info("DINOv2 索引为空，等待构建")
 
-    def _ensure_encoder(self) -> DINOv2Encoder:
+    def _fingerprint_matches(self, enc: DINOv2Encoder) -> bool:
+        """索引自述文件的指纹是否与给定编码器一致；读不到一律按「不一致」处理。"""
+        info_path = getattr(self, "info_path", None)
+        fp = getattr(enc, "fingerprint", None)
+        if info_path is None or not callable(fp) or not info_path.exists():
+            return False
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        saved = info.get("fingerprint")
+        return bool(saved) and saved != "unknown" and saved == fp()
+
+    def _check_fingerprint(self) -> None:
+        """比对索引指纹与当前编码器，提示两套索引是否同源。
+
+        换了 DINOv2 模型目录、或把 openset.dino.feature 从 cls 改成 mean，
+        向量空间就变了，旧索引与新查询向量不可比——表现为开放集判定整体
+        偏保守或偏宽松，但不会有任何异常。默认只告警（重建 14 万张要时间，
+        且服务还能用）；设 CINEYE_STRICT_INDEX=1 时直接抛错。
+        """
+        info_path = getattr(self, "info_path", None)
+        if self.encoder is None or info_path is None or not info_path.exists():
+            return
+        self._fp_checked = True
+        if self._fingerprint_matches(self.encoder):
+            return
+        fp = getattr(self.encoder, "fingerprint", None)
+        if not callable(fp):  # 手工装配的编码器（测试/第三方）不参与指纹校验
+            return
+        try:
+            saved = json.loads(info_path.read_text(encoding="utf-8")).get("fingerprint")
+        except (OSError, ValueError):
+            saved = None
+        msg = (f"DINOv2 索引指纹 {saved or '缺失'} 与当前编码器 {fp()} 不一致，"
+               "请重建索引（scripts/12_build_gallery.py --rebuild --with-dino）")
+        if os.environ.get("CINEYE_STRICT_INDEX", "").lower() in {"1", "true", "yes"}:
+            raise ValueError(msg)
+        log.warning(msg)
+
+    def _ensure_encoder(self, *, strict: bool = True) -> DINOv2Encoder:
+        """取编码器；首次取到时补做指纹校验。
+
+        服务里的 DINOv2OpenSet 是惰性构造的（encoder=None），_load 阶段没有
+        编码器可比指纹，只能推迟到这里。strict=False 供重建路径使用——重建
+        本来就要换掉旧向量，此时因指纹不一致抛错会让索引无法自愈。
+        """
         if self.encoder is None:
             self.encoder = DINOv2Encoder(cfg=self.cfg, device=self.device if hasattr(self, "device") else None)
+        if strict and not getattr(self, "_fp_checked", False):
+            self._check_fingerprint()
         return self.encoder
 
+    @staticmethod
+    def _records_key(records: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
+        """把记录列表归一成 (movie_id, kind, path) 集合，用于判断索引是否过期。"""
+        return {
+            (str(r["movie_id"]), str(r.get("kind") or "frame"), str(r["path"]))
+            for r in records
+        }
+
     def build(self, records: list[dict[str, Any]], *, force: bool = False) -> int:
-        """从图库元数据构建 DINOv2 索引；返回写入图片数。"""
+        """构建/同步 DINOv2 索引；返回写入图片数。
+
+        这个方法被设计成**幂等同步**而不是一次性写入：DINO 侧没有增量能力
+        （向量空间与 ResNet 无关，无法只追加新增行），所以只要图库的记录集合
+        或编码器指纹与现有索引不一致，就整体重编码；两者都一致时直接跳过，
+        让 `12_build_gallery.py --with-dino` 可以无脑重复执行。
+
+        Args:
+            records: 与 ResNet 图库索引同源的 [{movie_id, kind, path}, ...]。
+            force: 无条件全量重编码（--rebuild 显式要求时用）。
+
+        Returns:
+            最终索引中的图片数（0 表示记录为空或全部图片都读不出）。
+        """
+        if not records:
+            log.warning("DINOv2 索引构建：记录为空，跳过")
+            return 0
+
         if not force and self.X is not None and len(self.meta) > 0:
-            return int(len(self.meta))
-        enc = self._ensure_encoder()
+            if self._records_key(records) != self._records_key(self.meta):
+                log.info("DINOv2 索引与图库记录不一致（索引 %d / 目标 %d），触发全量重建",
+                         len(self.meta), len(records))
+            else:
+                enc = self._ensure_encoder(strict=False)
+                if self._fingerprint_matches(enc):
+                    log.info("DINOv2 索引已是最新（%d 张），跳过重建", len(self.meta))
+                    return int(len(self.meta))
+                log.info("DINOv2 索引指纹与当前编码器不一致，触发全量重建")
+
+        enc = self._ensure_encoder(strict=False)
         paths = [r["path"] for r in records]
         X, valid = enc.encode_paths(paths)
         if not valid:
+            log.warning("DINOv2 索引构建：%d 张图片全部读取失败，保留原索引", len(paths))
             return 0
+        if len(valid) != len(records):
+            # 读不出的图会让 DINO 与 ResNet 的行集合分叉，必须显式告知
+            log.warning("DINOv2 编码跳过 %d 张无法读取的图片，索引将与图库记录不完全一致",
+                        len(records) - len(valid))
         rows = [{
             "movie_id": str(records[i]["movie_id"]),
             "kind": str(records[i].get("kind", "frame")),
             "path": str(records[i]["path"]),
             "image_id": records[i].get("image_id"),
         } for i in valid]
-        np.save(self.emb_path, X.astype(np.float32))
-        self.meta_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.info_path.write_text(json.dumps({
+
+        # 与 GalleryIndex._save 同款原子写：重建 14 万张要几分钟，中途被打断时
+        # 不能留下「新向量 + 旧 meta」这种行号错位的组合
+        tmp_emb = self.emb_path.with_name(self.emb_path.name + ".tmp")
+        with tmp_emb.open("wb") as f:
+            np.save(f, X.astype(np.float32))  # 传文件对象，避免 numpy 自动补 .npy 后缀
+        os.replace(tmp_emb, self.emb_path)
+        tmp_meta = self.meta_path.with_name(self.meta_path.name + ".tmp")
+        tmp_meta.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, self.meta_path)
+        tmp_info = self.info_path.with_name(self.info_path.name + ".tmp")
+        tmp_info.write_text(json.dumps({
             "dim": int(X.shape[1]), "n": int(X.shape[0]),
             "fingerprint": enc.fingerprint(),
-            "model": enc.model_name,
+            "model": getattr(enc, "model_name", "unknown"),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_info, self.info_path)  # 最后写自述文件，作为重建完成的标记
+
         self.X, self.meta = X, rows
         self._path_norm = None
+        self._fp_checked = True  # 刚写的指纹就是当前的，无需再校验
         log.info("DINOv2 索引已构建：%d 张 / %d 维", len(rows), X.shape[1])
         return len(rows)
 
@@ -288,15 +409,41 @@ class DINOv2OpenSet:
             hit = np.flatnonzero(np.isin(self._path_norm, list(exclude_paths)))
             if hit.size:
                 best[hit] = -1.0
-        by_movie: dict[str, float] = {}
-        for j in np.argsort(-best):
-            sim = float(best[j])
-            if sim < 0:
-                break
-            mid = str(self.meta[j]["movie_id"])
-            if sim > by_movie.get(mid, -1.0):
-                by_movie[mid] = sim
-        return sorted(by_movie.items(), key=lambda kv: -kv[1])[:top_k]
+        # 不做全量排序（14 万行 argsort 本身就要 ~10ms）。只取高分小窗口，
+        # 按 (分数降序, 行号升序) 排好再聚合；窗口内凑不够 top_k 部电影时
+        # 成倍扩窗，最坏退化到全量——与全量稳定排序的结果一致。
+        n = len(best)
+        window = min(n, max(256, top_k * 20))
+        while True:
+            if window >= n:
+                cand = np.arange(n, dtype=np.intp)
+            else:
+                cand = np.argpartition(-best, window - 1)[:window].astype(np.intp)
+                boundary = float(best[cand].min())
+                needed = int(np.count_nonzero(best >= boundary))
+                if needed > window:  # 边界并列行被切在窗口外，整批纳入
+                    window = min(n, max(needed, window * 2))
+                    continue
+            cand = cand[np.lexsort((cand, -best[cand]))]
+            by_movie: dict[str, float] = {}
+            need_more = True
+            for j in cand:
+                sim = float(best[j])
+                if sim < 0:  # movie_mask / exclude_paths 屏蔽的行，降序后面只会更低
+                    need_more = False
+                    break
+                mid = str(self.meta[int(j)]["movie_id"])
+                if sim > by_movie.get(mid, -1.0):
+                    by_movie[mid] = sim
+                if len(by_movie) >= top_k:
+                    kth = sorted(by_movie.values(), reverse=True)[top_k - 1]
+                    if sim < kth:
+                        need_more = False
+                        break  # 后面的分数只会更低，无法挤进 top_k
+            if need_more and window < n:
+                window = min(n, window * 4)
+                continue
+            return sorted(by_movie.items(), key=lambda kv: -kv[1])[:top_k]
 
     def probability(self, top1: float, separation: float) -> float | None:
         """把 (top1, separation) 映射成库内概率；无标定文件时返回 None。"""

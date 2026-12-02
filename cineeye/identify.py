@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,11 @@ from .predict import Predictor
 from .utils import get_logger
 
 log = get_logger("cineeye.identify")
+
+# DINOv2 惰性加载锁：Identifier 本体是进程单例，但 HTTP 多线程会同时进来。
+# 不加锁时多个请求各自加载 14 万帧 DINO 索引（约 215MB）+ transformers 模型，
+# 显存/内存翻倍；模块级锁对所有实例生效，测试里手工 __new__ 的对象也适用。
+_OPENSET_LOCK = threading.RLock()
 
 
 class Identifier:
@@ -260,9 +266,11 @@ class Identifier:
 
     # ---------------------------------------------------------------- DINOv2 开放集
     def _get_openset(self) -> DINOv2OpenSet:
-        """惰性构建 DINOv2 判据（模型 + 索引只在第一次识别时加载）。"""
+        """惰性构建 DINOv2 判据（模型 + 索引只在第一次识别时加载，并发安全）。"""
         if self._openset is None:
-            self._openset = DINOv2OpenSet(cfg=self.cfg, device=self.device)
+            with _OPENSET_LOCK:
+                if self._openset is None:
+                    self._openset = DINOv2OpenSet(cfg=self.cfg, device=self.device)
         return self._openset
 
     def _openset_judge(self, images: list[np.ndarray]) -> dict[str, Any] | None:
@@ -599,6 +607,40 @@ class Identifier:
     def get_actor(self, person_id: str) -> dict[str, Any] | None:
         """按 person_id 取演员档案及参演电影（透传 MetaStore）。"""
         return self.store.get_actor(person_id)
+
+    def warmup(self) -> dict[str, Any]:
+        """启动阶段预热惰性组件，避免首个识别请求超时。
+
+        目前主要补 DINOv2 开放集：--with-identifier 以前只预热了图库/元数据/
+        演员，DINOv2 的 transformers 模型 + 14 万帧索引仍要等第一次 /identify
+        才加载，实测首请求耗时约 16 秒，客户端很容易判定为超时。
+        预热失败只告警，不中断启动；首次请求会按 _openset_judge 的降级逻辑重试。
+
+        Returns:
+            预热状态摘要（不依赖 store/gallery，便于单测直接装配）。
+        """
+        enabled = bool(getattr(self, "openset_enabled", False))
+        if enabled:
+            try:
+                self._get_openset()
+                log.info("DINOv2 开放集已预热")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("DINOv2 开放集预热失败，首次识别时重试：%s", exc)
+        # 再做一次「空图」推理：CUDA 上下文、cuDNN/cuBLAS kernel 与 transformer
+        # 首次 forward 的初始化都发生在第一次调用里，放到启动阶段可让首请求
+        # 从约 3.9 秒降到几百毫秒。失败只告警，不影响服务可用性。
+        dummy = np.zeros((64, 64, 3), dtype=np.uint8)
+        try:
+            vec = self.encoder.encode([dummy])
+            self.gallery.search(vec[0], top_k=1)
+            if self.classifier is not None:
+                import torch
+                self.classifier.predict_proba(torch.stack([self.classifier._transform(dummy)]))
+            if self._openset is not None:
+                self._openset.judge([dummy])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("推理链路预热失败（不影响服务启动）：%s", exc)
+        return {"openset_enabled": enabled, "openset_preloaded": self._openset is not None}
 
     def status(self) -> dict[str, Any]:
         """健康检查/巡检信息：元数据、图库、开放集、演员、编码器与设备状态。

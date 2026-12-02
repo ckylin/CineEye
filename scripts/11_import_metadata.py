@@ -46,6 +46,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cineeye.cli import base_parser, load_cfg  # noqa: E402
+from cineeye.config import path as cfg_path  # noqa: E402
 from cineeye.metadata import MetaStore  # noqa: E402
 from cineeye.metadata.providers import build_provider  # noqa: E402
 from cineeye.utils import ensure_dir, get_logger  # noqa: E402
@@ -64,10 +65,7 @@ def import_labelmap(store: MetaStore, cfg: dict) -> int:
     import pandas as pd
 
     n = 0
-    label_map_path = Path(cfg["data"]["label_map"])
-    if not label_map_path.is_absolute():
-        # 配置里的路径都相对项目根，这里手工解析，避免依赖 cineeye.config.path 的副作用
-        label_map_path = Path(__file__).resolve().parents[1] / label_map_path
+    label_map_path = cfg_path(cfg, "data.label_map")
     if not label_map_path.exists():
         # 没训练过就没有类别可用，属于正常情况，只告警不报错
         log.warning("找不到 %s，跳过占位档案", label_map_path)
@@ -78,7 +76,10 @@ def import_labelmap(store: MetaStore, cfg: dict) -> int:
     id_map_path = Path(__file__).resolve().parents[1] / "outputs/reports/movie_id_map.json"
     id_map = json.loads(id_map_path.read_text(encoding="utf-8")) if id_map_path.exists() else {}
 
-    manifest_path = Path(__file__).resolve().parents[1] / "data/manifest.csv"
+    # 必须走配置里的路径：自定义数据目录（CineEye_data / 测试沙箱）下若写死
+    # data/manifest.csv、data/frames，会读到空目录，图库建出来是 0 张。
+    manifest_path = cfg_path(cfg, "data.manifest")
+    frames_root = cfg_path(cfg, "data.frames_dir")
     year_by_label: dict[str, int | None] = {}
     if manifest_path.exists():
         df = pd.read_csv(manifest_path)
@@ -99,7 +100,7 @@ def import_labelmap(store: MetaStore, cfg: dict) -> int:
             provider="labelmap",
         )
         # 把已有帧登记为图库图片（frame 类型）
-        frames_dir = Path(__file__).resolve().parents[1] / "data/frames" / label
+        frames_dir = frames_root / label
         if frames_dir.exists():
             count = 0
             for img in sorted(frames_dir.rglob("*.jpg")):

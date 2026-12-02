@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -73,23 +74,77 @@ class GalleryIndex:
     def _load(self) -> None:
         """从磁盘加载已有索引；文件缺失则保持空索引等构建。
 
-        embeddings.npy 与 meta.json 必须成对存在，行号一一对应，
-        缺任何一个都按空索引处理（宁可重建也不要错位检索）。
+        embeddings.npy 与 meta.json 必须成对存在且行数严格相等：
+        旧版只判断「两个文件都在」，若重建过程被中断（向量写了一半、
+        meta 已全量写入），检索时 self.meta[i] 会指向错误的电影，
+        表现为「认得出画面但报出另一部片」，且没有任何报错。现在直接
+        fail fast，让运维重建索引，而不是静默给出错位结果。
         """
-        if self.emb_path.exists() and self.meta_path.exists():
-            self.X = np.load(self.emb_path).astype(np.float32)
-            self.meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-            log.info("图库索引已加载：%d 张图片 / %d 维", len(self.meta), self.X.shape[1] if self.X.ndim == 2 else 0)
+        has_emb, has_meta = self.emb_path.exists(), self.meta_path.exists()
+        if has_emb and has_meta:
+            X = np.load(self.emb_path).astype(np.float32)
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            if X.ndim != 2:
+                raise ValueError(f"图库索引损坏：embeddings.npy 应为二维矩阵，实际 shape={X.shape}")
+            if X.shape[0] != len(meta):
+                raise ValueError(
+                    f"图库索引损坏：embeddings.npy 有 {X.shape[0]} 行，meta.json 有 {len(meta)} 条；"
+                    "两者必须一一对应。请重建索引（scripts/12_build_gallery.py --rebuild）"
+                )
+            self.X, self.meta = X, meta
+            self._check_fingerprint()
+            log.info("图库索引已加载：%d 张图片 / %d 维", len(self.meta), self.X.shape[1])
         else:
+            if has_emb != has_meta:
+                log.warning("图库索引文件缺一半（embeddings.npy / meta.json），按空索引处理，请重建")
             log.info("图库索引为空，等待构建")
 
+    def _check_fingerprint(self) -> None:
+        """比对索引指纹与当前编码器。
+
+        换了 best.pt / data.image_size 却没重建索引时，向量空间已经变了，
+        检索结果会系统性变差（表现为「大概像但总差一点」）。默认只告警，
+        因为老索引可能没写指纹、重建也需要时间；设置 CINEYE_STRICT_INDEX=1
+        后改为直接抛错，避免在错误向量空间上继续服务。
+        """
+        if self.encoder is None or not self.info_path.exists():
+            return
+        strict = os.environ.get("CINEYE_STRICT_INDEX", "").lower() in {"1", "true", "yes"}
+        try:
+            info = json.loads(self.info_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if strict:
+                raise ValueError(f"索引自述文件损坏：{self.info_path}")
+            return
+        saved = info.get("fingerprint")
+        current = self.encoder.fingerprint()
+        if saved and saved != "unknown" and saved != current:
+            msg = (f"图库索引指纹 {saved} 与当前编码器 {current} 不一致，"
+                   "请重建索引（scripts/12_build_gallery.py --rebuild）")
+            if strict:
+                raise ValueError(msg)
+            log.warning(msg)
+
     def _save(self) -> None:
-        """整体重写三个索引文件（增量 add 也是全量落盘，几千张规模秒级）。"""
+        """原子重写三个索引文件（增量 add 也是全量落盘）。
+
+        每个文件先写同目录下的 .tmp 再 os.replace：重建 14 万帧索引时若中途
+        崩溃，不会留下「新向量 + 旧 meta」这种半新半旧、行号错位的组合。
+        index.meta.json 最后写，作为一次完整重建的完成标记。
+        """
         if self.X is None:
             return
-        # 存 float32 且只存 numpy 数组：设备无关，换 GPU/CPU/换机器都能直接 load
-        np.save(self.emb_path, self.X.astype(np.float32))
-        self.meta_path.write_text(json.dumps(self.meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # np.save 传文件对象可避免它自动追加 .npy 后缀，临时文件名才能原样替换
+        tmp_emb = self.emb_path.with_name(self.emb_path.name + ".tmp")
+        with tmp_emb.open("wb") as f:
+            np.save(f, self.X.astype(np.float32))  # float32：设备无关，换 GPU/机器都能直接 load
+        os.replace(tmp_emb, self.emb_path)
+
+        tmp_meta = self.meta_path.with_name(self.meta_path.name + ".tmp")
+        tmp_meta.write_text(json.dumps(self.meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, self.meta_path)
+
         info = {
             "dim": int(self.X.shape[1]),
             "n": int(self.X.shape[0]),
@@ -97,7 +152,9 @@ class GalleryIndex:
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "use_faiss": self.use_faiss,
         }
-        self.info_path.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_info = self.info_path.with_name(self.info_path.name + ".tmp")
+        tmp_info.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_info, self.info_path)
 
     def _ensure_encoder(self) -> ImageEncoder:
         """懒加载编码器：检索/写入前才真正加载权重，加快空索引启动。
@@ -136,10 +193,18 @@ class GalleryIndex:
             log.info("图库无新增图片（%d 张已存在）", len(records))
             return 0
         paths = [r["path"] for r in todo]
-        X_new = enc.encode_paths(paths)
-        # 过滤掉读取失败的行（norm 为 0 的占位行不能进索引，否则检索会错位）
-        valid = [i for i in range(len(todo)) if np.linalg.norm(X_new[i]) > 0]
-        X_new = X_new[valid]
+        X_new, valid = enc.encode_paths(paths)
+        if not valid:
+            # 全部读不出：宁可不动索引，也不写空矩阵把旧索引清掉
+            log.warning("图库编码：%d 张图片全部读取失败，索引未改动", len(paths))
+            return 0
+        if len(valid) != len(todo):
+            # 元数据库里可能残留已删除/损坏的图片记录。必须按 valid 同步过滤
+            # todo，否则 features 的行号会与 todo 错位——旧实现正是这里越界。
+            missing = [str(todo[i]["path"]) for i in sorted(set(range(len(todo))) - set(valid))]
+            log.warning("图库编码跳过 %d 张无法读取的图片（文件缺失或损坏），仅按可读取部分建索引；"
+                        "建议清理元数据库中这些记录，前 3 条：%s",
+                        len(missing), missing[:3])
         todo = [todo[i] for i in valid]
         if not todo:
             return 0
@@ -169,11 +234,97 @@ class GalleryIndex:
 
         Returns:
             重建后的索引图片总数。
+
+        Note:
+            先清空内存再全量编码。若一张都编不出来（例如数据目录挂载丢失，
+            全部路径失效），回滚到重建前的内存状态——磁盘上的索引本来就没被
+            覆盖，不回滚就会出现「文件还是好的、进程内索引却空了」的分裂状态。
         """
+        old_X, old_meta = self.X, self.meta
         self.X, self.meta = None, []
-        return self.add(records, force=True)
+        n = self.add(records, force=True)
+        if n == 0:
+            self.X, self.meta = old_X, old_meta
+            if old_X is not None:
+                log.warning("图库重建未编码成功任何图片，已回滚到重建前的 %d 张索引", len(old_meta))
+        return n
 
     # ---------------------------------------------------------------- 检索
+    def _collect(self, sims: np.ndarray, *, top_k: int | None = None,
+                 kind: str | None = None, thr: float = 0.0) -> list[dict]:
+        """从一列相似度中按电影聚合 top-k：向量化排序 + 提前截断。
+
+        旧实现对全部 N 行做 Python 循环（14 万帧时每个查询视图 ~14 万次
+        dict 读写）。这里改成一次 numpy 稳定排序拿候选行序，再只遍历高分前缀：
+
+        - 稳定排序保证同分行按原始行序出现，与旧版逐行遍历的 tie 口径一致；
+        - 已收集 k 部电影且当前分数严格低于第 k 名时即可停止——后面所有行
+          分数只会更低，既挤不进 top-k，也不会改变已有电影的最高分；
+        - thr（最低相似度）同样利用降序提前 break，语义与旧版 continue 一致。
+
+        于是常见查询只需遍历几十到几百行，而不是全库 14 万行。
+        """
+        k = self.top_k if top_k is None else top_k
+        if k <= 0 or len(sims) == 0:
+            return []
+        # 排序键用「对外展示/比较用的 6 位小数分数」，与旧实现 best 里存的
+        # round(sim, 6) 完全同口径；否则两个只差 1e-7 的行 round 后并列，
+        # 排序顺序会与旧版逐行插入的顺序不同。
+        scores = np.round(np.asarray(sims, dtype=np.float64), 6)
+        n = len(scores)
+        # 不做全量排序（14 万行稳定排序约 10ms，比原来的逐行循环还慢）。
+        # 真实图库里 top256 高分帧已覆盖约 27 部电影，取一个小的高分窗口
+        # 就足够凑出 top-k；窗口不够时按需成倍扩大，最坏退化到全量。
+        window = min(n, max(256, k * 20))
+        while True:
+            if window >= n:
+                cand = np.arange(n, dtype=np.intp)
+            else:
+                cand = np.argpartition(-scores, window - 1)[:window].astype(np.intp)
+                boundary = float(scores[cand].min())
+                # 与边界分数并列的行可能被 argpartition 任意切在窗口外，
+                # 必须整批纳入，才能保持「同分按行序小者优先」的口径。
+                needed = int(np.count_nonzero(scores >= boundary))
+                if needed > window:
+                    window = min(n, max(needed, window * 2))
+                    continue
+            # 按 (分数降序, 行号升序) 排序：等价于全量稳定排序在这个高分前缀上的结果
+            cand = cand[np.lexsort((cand, -scores[cand]))]
+            best: dict[str, dict[str, Any]] = {}
+            need_more = True
+            for i in cand:
+                sim, rsim = float(sims[i]), float(scores[i])
+                # 6 位精度余量：rsim 比门槛低 1e-6 以上时，raw 也必然低于门槛
+                if rsim < thr - 1e-6:
+                    need_more = False  # 降序：后面的行全部可忽略
+                    break
+                if sim < thr:
+                    continue
+                m = self.meta[int(i)]
+                if kind and m.get("kind") != kind:
+                    continue  # 按 kind 过滤：例如视频帧查询只比帧库，不比海报库
+                mid = m["movie_id"]
+                cur = best.get(mid)
+                if cur is None or sim > cur["similarity"]:  # 同片多图只留最高分
+                    best[mid] = {
+                        "movie_id": mid,
+                        "similarity": rsim,
+                        "kind": m.get("kind"),
+                        "matched_path": m.get("path"),
+                    }
+                if len(best) >= k:
+                    # k 很小（通常 5~15），每轮重算第 k 名的开销可忽略。
+                    # 只在严格低于第 k 名时退出，保证并列分数全部被处理。
+                    kth = sorted((float(v["similarity"]) for v in best.values()), reverse=True)[k - 1]
+                    if rsim < kth:
+                        need_more = False
+                        break
+            if need_more and window < n:
+                # 窗口内没凑够 k 部电影（例如 kind 过滤掉大量高分帧），扩大召回面
+                window = min(n, window * 4)
+                continue
+            return sorted(best.values(), key=lambda d: -d["similarity"])[:k]
+
     def search(self, query_vec: np.ndarray, *, top_k: int | None = None,
                kind: str | None = None, min_similarity: float | None = None) -> list[dict]:
         """单向量检索，返回按电影聚合的候选列表。
@@ -196,25 +347,7 @@ class GalleryIndex:
         q = q / (np.linalg.norm(q) + 1e-9)  # 再归一化一次，容忍外部传入未归一化向量
         sims = self.X @ q  # 余弦相似度：归一化向量的点积
         thr = self.min_sim if min_similarity is None else min_similarity
-        k = self.top_k if top_k is None else top_k
-
-        best: dict[str, dict[str, Any]] = {}
-        for i, sim in enumerate(sims):
-            if float(sim) < thr:
-                continue
-            m = self.meta[i]
-            if kind and m.get("kind") != kind:
-                continue  # 按 kind 过滤：例如视频帧查询只比帧库，不比海报库
-            mid = m["movie_id"]
-            cur = best.get(mid)
-            if cur is None or sim > cur["similarity"]:  # 同片多图只留最高分
-                best[mid] = {
-                    "movie_id": mid,
-                    "similarity": round(float(sim), 6),
-                    "kind": m.get("kind"),
-                    "matched_path": m.get("path"),
-                }
-        return sorted(best.values(), key=lambda d: -d["similarity"])[:k]
+        return self._collect(sims, top_k=top_k, kind=kind, thr=float(thr))
 
     def search_images(self, images: list[np.ndarray], *, top_k: int | None = None,
                       kind: str | None = None, aggregation: str | None = None) -> list[dict]:
@@ -237,12 +370,20 @@ class GalleryIndex:
         Returns:
             按聚合分降序的电影候选，每项含 n_evidence（命中图片数）。
         """
-        if not images:
+        if not images or self.X is None or self.X.shape[0] == 0:
             return []
         enc = self._ensure_encoder()
-        X = enc.encode(images)
+        X = np.asarray(enc.encode(images), dtype=np.float32)
+        X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+        k = top_k or self.top_k
+        # 一次 GEMM 算出「全部库图 × 全部查询视图」的相似度矩阵。
+        # 旧版逐视图调用 self.search()，14 万帧 × 5 视图意味着把 1.1GB 向量
+        # 重复扫五遍；合并成 X @ Q.T 只扫一遍，BLAS 还能复用缓存。
+        # 矩阵仅 (N, M) float32：N=14 万、M=16 帧时约 9MB，内存可忽略。
+        sims = self.X @ np.ascontiguousarray(X.T)
         # 每张图先各自取 top_k*3 候选，扩大召回面，聚合后再截断到 top_k
-        per_image = [self.search(X[i], top_k=(top_k or self.top_k) * 3, kind=kind) for i in range(len(X))]
+        per_image = [self._collect(sims[:, i], top_k=k * 3, kind=kind, thr=self.min_sim)
+                     for i in range(X.shape[0])]
         scores: dict[str, list[float]] = {}
         evidence: dict[str, dict] = {}
         for one in per_image:

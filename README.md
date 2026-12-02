@@ -50,7 +50,30 @@ TMPDIR="C:/Users/kylin/Documents/CineEye_data/.tmp" \
 
 # 健康检查
 curl http://localhost:8091/health
+
+# 重建两套索引（换权重/换分辨率/换 DINO 模型后必做）
+"c:/Program Files/Python314/python.exe" scripts/12_build_gallery.py \
+  --config "C:/Users/kylin/Documents/CineEye_data/configs/train_v3.yaml" \
+  --device cuda --rebuild --with-dino
+
+# 确认两套索引同源（只读，不加载模型）
+"c:/Program Files/Python314/python.exe" scripts/12_build_gallery.py \
+  --config "C:/Users/kylin/Documents/CineEye_data/configs/train_v3.yaml" \
+  --stats --with-dino
 ```
+
+> **索引为什么要一起重建**：ResNet 图库（主检索）与 DINOv2 索引（开放集判据）是两个
+> 互不相干的向量空间，但必须基于同一批图片。只重建一套，另一套就会拿新模型的查询向量
+> 去比旧模型的库向量——相似度整体失真却不报错。`--with-dino` 以 ResNet 重建后的实际
+> 行集合为准编码 DINO，且是幂等的（已最新则跳过），可以放心重复执行。
+> 设 `CINEYE_STRICT_INDEX=1` 可让指纹不一致从「日志告警」升级为「启动失败」。
+
+> **安全提示**：管理接口默认无鉴权，仅适合内网/本机。若服务能被局域网其他机器访问，
+> 启动前设置 `CINEYE_ADMIN_TOKEN`，所有 `/admin/*` API 需带 `X-CineEye-Token`；
+> 前端在浏览器控制台执行一次
+> `localStorage.setItem('cineeye_admin_token', '<token>')` 即可。
+> 对外部署再配 `CINEYE_CORS_ORIGIN`（来源白名单）与 `CINEYE_ALLOWED_ROOTS`（path 入参目录），
+> 详见 [API 文档](docs/API_GUIDE.md#8-安全与部署)。
 
 更多（训练、图库重建、验收、回退）见 **[部署手册](../../CineEye_data/docs/部署手册.md)**。
 
@@ -61,7 +84,7 @@ curl http://localhost:8091/health
 - `cineeye/` —— 核心库（data / models / train / gallery / openset / identify / metadata / actors / serve）
 - `scripts/` —— CLI 入口（01~12：建库、划分、训练、评估、建图库、服务）
 - `configs/default.yaml` —— 默认配置模板（**实际生效配置在 CineEye_data/configs/**）
-- `tests/` —— 40 项测试
+- `tests/` —— 68 项测试（含安全加固、并发单例、检索等价性、索引同步回归）
 - `docs/API_GUIDE.md` —— HTTP 接口完整文档
 - `docs/_archived_20261124/` —— 早期架构文档（6 部片/CPU 时代），仅供参考
 
@@ -75,7 +98,16 @@ curl http://localhost:8091/health
 4. **双闸门开集拒识**：ResNet50 `top1≥0.90` 直通；其余候选必须 ResNet50 图库校准
    与 DINOv2 自监督校准同时通过。留出 10 部片实测库外误通过从 89.5% 降到 1.5%。
 5. **剧照补图**：宣传照/海报与正片帧风格差异大时，作为 `still` 加入图库即可，无需重训。
+6. **14 万帧检索**：多裁剪/多帧查询合并成一次矩阵乘，按高分小窗口聚合，
+   避免每个视图都扫全库做十几万次 Python 循环；聚合结果与旧实现逐行一致（含并列分数口径）。
+7. **完整预热**：`--with-identifier` 现在连 DINOv2 模型与索引一起加载，
+   首个 `/identify` 不再等十几秒；管理接口可设 `CINEYE_ADMIN_TOKEN` 开启鉴权。
+8. **后台任务继承服务配置**：`/admin/train` 未指定配置时沿用启动时的 `--config`，
+   抽帧/清单/训练三步都带；任务库、上传目录也跟随配置的数据根，不会跑偏到仓库默认目录。
+9. **两套索引同步重建**：`12_build_gallery.py --with-dino` 一次重建 ResNet 与 DINOv2
+   索引，以 ResNet 重建后的实际行集合为准；DINO 侧补齐行数/指纹校验与原子写，
+   记录集合或编码器一变就整体重编码，避免「换了 DINO 模型却还在用旧库向量」这种静默劣化。
 
 ---
 
-*更新于 2026-11-29。*
+*更新于 2026-12-02。*
